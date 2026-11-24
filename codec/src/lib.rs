@@ -16,7 +16,7 @@ use config::keyassignment::{PaneDirection, ScrollbackEraseMode};
 use mux::client::{ClientId, ClientInfo};
 use mux::pane::PaneId;
 use mux::renderable::{RenderableDimensions, StableCursorPosition};
-use mux::tab::{PaneNode, SerdeUrl, SplitRequest, TabId};
+use mux::tab::{PaneNode, SerdeUrl, SplitRequest, TabDest, TabId};
 use mux::window::WindowId;
 use mux::FeishuState;
 use portable_pty::CommandBuilder;
@@ -442,7 +442,7 @@ macro_rules! pdu {
 /// The overall version of the codec.
 /// This must be bumped when backwards incompatible changes
 /// are made to the types and protocol.
-pub const CODEC_VERSION: usize = 50;
+pub const CODEC_VERSION: usize = 51;
 
 // Defines the Pdu enum.
 // Each struct has an explicit identifying number.
@@ -510,6 +510,8 @@ pdu! {
     SetWindowTabOrder: 67,
     SpawnPaneInStack: 68,
     MovePaneToStack: 69,
+    MoveTab: 70,
+    MoveTabResponse: 71,
 }
 
 impl Pdu {
@@ -527,7 +529,8 @@ impl Pdu {
             | Self::SetPaneZoomed(_)
             | Self::SpawnV2(_)
             | Self::SpawnPaneInStack(_)
-            | Self::MovePaneToStack(_) => true,
+            | Self::MovePaneToStack(_)
+            | Self::MoveTab(_) => true,
             _ => false,
         }
     }
@@ -682,8 +685,9 @@ pub struct SpawnPaneInStack {
     pub command_dir: Option<String>,
 }
 
-/// Move `pane_id` into the stack holding `target_pane_id` (same tab only),
-/// at position `index` among that stack's members.
+/// Move `pane_id` into the stack holding `target_pane_id`, which may be in
+/// another tab of the same domain, at position `index` among that stack's
+/// members.
 #[derive(Deserialize, Serialize, PartialEq, Debug)]
 pub struct MovePaneToStack {
     pub pane_id: PaneId,
@@ -696,6 +700,21 @@ pub struct MovePaneToNewTab {
     pub pane_id: PaneId,
     pub window_id: Option<WindowId>,
     pub workspace_for_new_window: Option<String>,
+    /// Where among the window's tabs the new tab goes; the end if `None`.
+    pub index: Option<usize>,
+}
+
+/// Move the whole of tab `tab_id`; see `TabDest`. The server answers with
+/// a MoveTabResponse naming the window the tab, or its panes, ended up in.
+#[derive(Deserialize, Serialize, PartialEq, Debug)]
+pub struct MoveTab {
+    pub tab_id: TabId,
+    pub dest: TabDest,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Debug)]
+pub struct MoveTabResponse {
+    pub window_id: WindowId,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Debug)]
@@ -1338,6 +1357,76 @@ mod test {
             },
             Pdu::decode(encoded.as_slice()).unwrap()
         );
+    }
+
+    fn round_trips(make: impl Fn() -> Pdu) {
+        let mut encoded = Vec::new();
+        make().encode(&mut encoded, 0x40).unwrap();
+        assert_eq!(
+            DecodedPdu {
+                serial: 0x40,
+                pdu: make()
+            },
+            Pdu::decode(encoded.as_slice()).unwrap()
+        );
+    }
+
+    #[test]
+    fn move_tab_round_trip() {
+        use mux::tab::{SplitDirection, TabDest};
+        let dests = vec![
+            TabDest::Window {
+                window_id: Some(4),
+                index: 2,
+                workspace: Some("session-x".into()),
+            },
+            TabDest::Window {
+                window_id: None,
+                index: 0,
+                workspace: None,
+            },
+            TabDest::Split {
+                pane_id: 7,
+                request: SplitRequest {
+                    direction: SplitDirection::Vertical,
+                    target_is_second: true,
+                    ..Default::default()
+                },
+            },
+            TabDest::Stack {
+                pane_id: 7,
+                index: 1,
+            },
+        ];
+        for dest in dests {
+            round_trips(|| {
+                Pdu::MoveTab(MoveTab {
+                    tab_id: 3,
+                    dest: dest.clone(),
+                })
+            });
+        }
+        round_trips(|| Pdu::MoveTabResponse(MoveTabResponse { window_id: 9 }));
+        assert!(Pdu::MoveTab(MoveTab {
+            tab_id: 3,
+            dest: TabDest::Stack {
+                pane_id: 7,
+                index: 1
+            },
+        })
+        .is_user_input());
+    }
+
+    #[test]
+    fn move_pane_to_new_tab_carries_its_index() {
+        round_trips(|| {
+            Pdu::MovePaneToNewTab(MovePaneToNewTab {
+                pane_id: 3,
+                window_id: Some(2),
+                workspace_for_new_window: None,
+                index: Some(1),
+            })
+        });
     }
 
     #[test]

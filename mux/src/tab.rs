@@ -695,6 +695,137 @@ fn cell_dimensions(size: &TerminalSize) -> TerminalSize {
     }
 }
 
+/// Where `Mux::move_tab` puts a whole tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TabDest {
+    /// Into window `window_id` at `index` (the end if past it), where it
+    /// becomes the active tab; into a new window in `workspace` if `None`.
+    Window {
+        window_id: Option<WindowId>,
+        index: usize,
+        workspace: Option<String>,
+    },
+    /// Beside the leaf holding `pane_id`, on the side and with the share of
+    /// its slot that `request` says; the tab then goes away.
+    Split {
+        pane_id: PaneId,
+        request: SplitRequest,
+    },
+    /// Every pane of the tab into the stack holding `pane_id`, starting at
+    /// `index`; the tab then goes away.
+    Stack { pane_id: PaneId, index: usize },
+}
+
+/// A tab's whole split tree, taken out of it by `Tab::take_tree` so that
+/// `Tab::graft` can put it into another tab, or `Tab::restore_tree` back
+/// where it came from.
+pub struct DetachedTree {
+    tree: Tree,
+    /// What the split sizes in `tree` add up to: the tab size, or, while the
+    /// tab was zoomed, its size before the zoom (zoom leaves the splits as
+    /// they were).
+    size: TerminalSize,
+    /// The active leaf, counted within `tree`.
+    active: usize,
+    /// The zoomed pane, which `restore_tree` puts back.
+    zoomed: Option<Arc<dyn Pane>>,
+}
+
+impl DetachedTree {
+    /// Every member, leaf by leaf in tree order and in strip order within
+    /// a leaf.
+    pub fn panes(&self) -> Vec<Arc<dyn Pane>> {
+        leaves(&self.tree)
+            .iter()
+            .flat_map(|stack| stack.panes().iter().cloned())
+            .collect()
+    }
+
+    /// The pane that was active in the tab the tree was taken from.
+    pub fn active_pane(&self) -> Option<Arc<dyn Pane>> {
+        if let Some(zoomed) = &self.zoomed {
+            return Some(Arc::clone(zoomed));
+        }
+        leaves(&self.tree)
+            .get(self.active)
+            .map(|stack| Arc::clone(stack.visible_pane()))
+    }
+
+    fn has_multi_member_stack(&self) -> bool {
+        leaves(&self.tree).iter().any(|stack| stack.len() > 1)
+    }
+}
+
+/// Whether both sides of `split_info` have room for a member row below
+/// their header rows, within a tab of `tab_size`.
+fn split_fits(
+    split_info: &SplitDirectionAndSize,
+    tab_size: &TerminalSize,
+    header_rows: usize,
+) -> bool {
+    split_info.first.rows >= min_leaf_rows(header_rows)
+        && split_info.first.cols > 0
+        && split_info.second.rows >= min_leaf_rows(header_rows)
+        && split_info.second.cols > 0
+        && split_info.top_of_second() + split_info.second.rows <= tab_size.rows
+        && split_info.left_of_second() + split_info.second.cols <= tab_size.cols
+}
+
+/// Splits `slot` as `request` asks; `min_rows` is the smallest height a
+/// side may have and `cell_dims` the size of one cell.
+fn split_slot(
+    slot: &TerminalSize,
+    request: SplitRequest,
+    min_rows: usize,
+    cell_dims: &TerminalSize,
+) -> SplitDirectionAndSize {
+    // `min` is the smallest size the new side may have.
+    fn split_dimension(dim: usize, request: SplitRequest, min: usize) -> (usize, usize) {
+        let target_size = match request.size {
+            SplitSize::Cells(n) => n,
+            SplitSize::Percent(n) => (dim * (n as usize)) / 100,
+        }
+        .max(min);
+
+        let remain = dim.saturating_sub(target_size + 1);
+
+        if request.target_is_second {
+            (remain, target_size)
+        } else {
+            (target_size, remain)
+        }
+    }
+
+    let ((width1, width2), (height1, height2)) = match request.direction {
+        SplitDirection::Horizontal => (
+            split_dimension(slot.cols, request, 1),
+            (slot.rows, slot.rows),
+        ),
+        SplitDirection::Vertical => (
+            (slot.cols, slot.cols),
+            split_dimension(slot.rows, request, min_rows),
+        ),
+    };
+
+    SplitDirectionAndSize {
+        direction: request.direction,
+        first: TerminalSize {
+            rows: height1 as _,
+            cols: width1 as _,
+            pixel_height: cell_dims.pixel_height * height1,
+            pixel_width: cell_dims.pixel_width * width1,
+            dpi: cell_dims.dpi,
+        },
+        second: TerminalSize {
+            rows: height2 as _,
+            cols: width2 as _,
+            pixel_height: cell_dims.pixel_height * height2,
+            pixel_width: cell_dims.pixel_width * width2,
+            dpi: cell_dims.dpi,
+        },
+    }
+}
+
 /// The `header_rows` that tabs created locally should use. Remote tabs keep
 /// the value the server reports instead.
 pub fn configured_header_rows() -> usize {
@@ -1074,6 +1205,58 @@ impl Tab {
 
     pub fn get_zoomed_pane(&self) -> Option<Arc<dyn Pane>> {
         self.inner.lock().get_zoomed_pane()
+    }
+
+    /// Whether `split_and_insert(pane_index, request, ..)` would find room,
+    /// without changing anything (zoom included).
+    pub fn check_split(&self, pane_index: usize, request: SplitRequest) -> anyhow::Result<()> {
+        self.inner.lock().check_split(pane_index, request)
+    }
+
+    /// Takes the whole split tree out, leaving the tab without panes (and
+    /// so dead). Nobody is told: either `graft` puts the tree into another
+    /// tab, or `restore_tree` puts it back.
+    pub fn take_tree(&self) -> Option<DetachedTree> {
+        self.inner.lock().take_tree()
+    }
+
+    /// Puts back a tree that `take_tree` took out of this tab, as it was.
+    pub fn restore_tree(&self, tree: DetachedTree) {
+        self.inner.lock().restore_tree(tree)
+    }
+
+    /// Puts `tree` beside the leaf holding `target_pane_id`, the way
+    /// `split_and_insert` puts a new pane there: `request` says on which
+    /// side and how much of the leaf's slot it gets. The tree keeps its
+    /// own splits, scaled to fit, and its active pane becomes this tab's.
+    /// A zoomed tab is unzoomed first.
+    ///
+    /// Everything is checked before anything changes; on refusal, the tree
+    /// is handed back, so that it can be restored where it came from, and
+    /// this tab is as it was.
+    pub fn graft(
+        &self,
+        target_pane_id: PaneId,
+        request: SplitRequest,
+        tree: DetachedTree,
+    ) -> Result<(), (anyhow::Error, DetachedTree)> {
+        self.inner.lock().graft(target_pane_id, request, tree)
+    }
+
+    /// Adds `panes`, in order, to the stack holding `target_pane_id`,
+    /// starting at `index` (the end if `None`); `show` becomes the visible
+    /// member and the active pane. All of them are sized before any joins,
+    /// so a refusal leaves the tab as it was.
+    pub fn add_panes_to_stack(
+        &self,
+        target_pane_id: PaneId,
+        index: Option<usize>,
+        panes: Vec<Arc<dyn Pane>>,
+        show: PaneId,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .lock()
+            .add_panes_to_stack(target_pane_id, index, panes, show)
     }
 }
 
@@ -2666,57 +2849,11 @@ impl TabInner {
     ) -> Option<SplitDirectionAndSize> {
         let cell_dims = self.cell_dimensions();
 
-        // `min` is the smallest size the new side may have.
-        fn split_dimension(dim: usize, request: SplitRequest, min: usize) -> (usize, usize) {
-            let target_size = match request.size {
-                SplitSize::Cells(n) => n,
-                SplitSize::Percent(n) => (dim * (n as usize)) / 100,
-            }
-            .max(min);
-
-            let remain = dim.saturating_sub(target_size + 1);
-
-            if request.target_is_second {
-                (remain, target_size)
-            } else {
-                (target_size, remain)
-            }
-        }
-
         // A leaf needs a member row below its header rows.
         let min_rows = min_leaf_rows(self.header_rows);
 
         if request.top_level {
-            let size = self.size;
-
-            let ((width1, width2), (height1, height2)) = match request.direction {
-                SplitDirection::Horizontal => (
-                    split_dimension(size.cols as usize, request, 1),
-                    (size.rows as usize, size.rows as usize),
-                ),
-                SplitDirection::Vertical => (
-                    (size.cols as usize, size.cols as usize),
-                    split_dimension(size.rows as usize, request, min_rows),
-                ),
-            };
-
-            return Some(SplitDirectionAndSize {
-                direction: request.direction,
-                first: TerminalSize {
-                    rows: height1 as _,
-                    cols: width1 as _,
-                    pixel_height: cell_dims.pixel_height * height1,
-                    pixel_width: cell_dims.pixel_width * width1,
-                    dpi: cell_dims.dpi,
-                },
-                second: TerminalSize {
-                    rows: height2 as _,
-                    cols: width2 as _,
-                    pixel_height: cell_dims.pixel_height * height2,
-                    pixel_width: cell_dims.pixel_width * width2,
-                    dpi: cell_dims.dpi,
-                },
-            });
+            return Some(split_slot(&self.size, request, min_rows, &cell_dims));
         }
 
         // Ensure that we're not zoomed, otherwise we'll end up in
@@ -2724,36 +2861,244 @@ impl TabInner {
         self.set_zoomed(false);
 
         // Split the leaf's slot, header rows included, not just its member.
-        self.slot_of_leaf(pane_index).map(|slot| {
-            let ((width1, width2), (height1, height2)) = match request.direction {
-                SplitDirection::Horizontal => (
-                    split_dimension(slot.cols, request, 1),
-                    (slot.rows, slot.rows),
-                ),
-                SplitDirection::Vertical => (
-                    (slot.cols, slot.cols),
-                    split_dimension(slot.rows, request, min_rows),
-                ),
-            };
+        self.slot_of_leaf(pane_index)
+            .map(|slot| split_slot(&slot, request, min_rows, &cell_dims))
+    }
 
-            SplitDirectionAndSize {
-                direction: request.direction,
-                first: TerminalSize {
-                    rows: height1 as _,
-                    cols: width1 as _,
-                    pixel_height: cell_dims.pixel_height * height1,
-                    pixel_width: cell_dims.pixel_width * width1,
-                    dpi: cell_dims.dpi,
-                },
-                second: TerminalSize {
-                    rows: height2 as _,
-                    cols: width2 as _,
-                    pixel_height: cell_dims.pixel_height * height2,
-                    pixel_width: cell_dims.pixel_width * width2,
-                    dpi: cell_dims.dpi,
-                },
-            }
+    fn check_split(&mut self, pane_index: usize, request: SplitRequest) -> anyhow::Result<()> {
+        if request.top_level && self.zoomed.is_some() {
+            anyhow::bail!("cannot split while zoomed");
+        }
+        let min_rows = min_leaf_rows(self.header_rows);
+        let cell_dims = self.cell_dimensions();
+        let slot = if request.top_level {
+            self.size
+        } else {
+            self.slot_of_leaf(pane_index).ok_or_else(|| {
+                anyhow::anyhow!("invalid pane_index {}; cannot split!", pane_index)
+            })?
+        };
+        let split_info = split_slot(&slot, request, min_rows, &cell_dims);
+        if !split_fits(&split_info, &self.size, self.header_rows) {
+            anyhow::bail!("No space for split!");
+        }
+        Ok(())
+    }
+
+    fn take_tree(&mut self) -> Option<DetachedTree> {
+        let tree = self.pane.take()?;
+        let zoomed = self.zoomed.take();
+        let size = if zoomed.is_some() {
+            self.size_before_zoom
+        } else {
+            self.size
+        };
+        Some(DetachedTree {
+            tree,
+            size,
+            active: self.active,
+            zoomed,
         })
+    }
+
+    fn restore_tree(&mut self, tree: DetachedTree) {
+        self.pane.replace(tree.tree);
+        self.zoomed = tree.zoomed;
+        self.active = tree.active;
+    }
+
+    fn graft(
+        &mut self,
+        target_pane_id: PaneId,
+        request: SplitRequest,
+        tree: DetachedTree,
+    ) -> Result<(), (anyhow::Error, DetachedTree)> {
+        let leaf = match self.leaf_of(target_pane_id) {
+            Ok(leaf) => leaf,
+            Err(err) => return Err((err, tree)),
+        };
+        if self.header_rows == 0 && tree.has_multi_member_stack() {
+            return Err((
+                anyhow::anyhow!(
+                    "tab {} has no header rows, so it cannot hold the stacks being moved into it",
+                    self.id
+                ),
+                tree,
+            ));
+        }
+        // The split works on the layout without zoom; a refusal puts the
+        // zoom back, so that it leaves the tab as it was.
+        let was_zoomed = self.set_zoomed(false);
+        let result = self.graft_unzoomed(leaf, request, tree);
+        if result.is_err() && was_zoomed {
+            self.set_zoomed(true);
+        }
+        result
+    }
+
+    fn graft_unzoomed(
+        &mut self,
+        leaf: usize,
+        request: SplitRequest,
+        tree: DetachedTree,
+    ) -> Result<(), (anyhow::Error, DetachedTree)> {
+        let header_rows = self.header_rows;
+        let min_rows = min_leaf_rows(header_rows);
+        let slot = match self.slot_of_leaf(leaf) {
+            Some(slot) => slot,
+            None => {
+                return Err((
+                    anyhow::anyhow!("tab {} has no leaf {}", self.id, leaf),
+                    tree,
+                ))
+            }
+        };
+        let request = SplitRequest {
+            top_level: false,
+            ..request
+        };
+        let cell_dims = self.cell_dimensions();
+        let split = split_slot(&slot, request, min_rows, &cell_dims);
+        let (new_slot, kept_slot) = if request.target_is_second {
+            (split.second, split.first)
+        } else {
+            (split.first, split.second)
+        };
+        let (min_x, min_y) = compute_min_size(&tree.tree, header_rows);
+        if new_slot.cols < min_x
+            || new_slot.rows < min_y
+            || kept_slot.cols == 0
+            || kept_slot.rows < min_rows
+        {
+            return Err((
+                anyhow::anyhow!(
+                    "No space for {} panes beside leaf {} of tab {}: {}x{} needed, {}x{} free",
+                    tree.panes().len(),
+                    leaf,
+                    self.id,
+                    min_x,
+                    min_y,
+                    new_slot.cols,
+                    new_slot.rows
+                ),
+                tree,
+            ));
+        }
+        let cursor = match self
+            .pane
+            .take()
+            .map(|root| root.cursor().go_to_nth_leaf(leaf))
+        {
+            Some(Ok(cursor)) => cursor,
+            Some(Err(cursor)) => {
+                self.pane.replace(cursor.tree());
+                return Err((
+                    anyhow::anyhow!("tab {} has no leaf {}", self.id, leaf),
+                    tree,
+                ));
+            }
+            None => return Err((anyhow::anyhow!("tab {} is empty", self.id), tree)),
+        };
+
+        // Nothing below can fail.
+        let DetachedTree {
+            tree: mut grafted,
+            size: grafted_size,
+            active: grafted_active,
+            zoomed: grafted_zoomed,
+        } = tree;
+        adjust_x_size(
+            &mut grafted,
+            new_slot.cols as isize - grafted_size.cols as isize,
+            &cell_dims,
+            header_rows,
+        );
+        adjust_y_size(
+            &mut grafted,
+            new_slot.rows as isize - grafted_size.rows as isize,
+            &cell_dims,
+            header_rows,
+        );
+        let cursor = cursor.map_subtree(|existing| {
+            let (left, right) = if request.target_is_second {
+                (existing, grafted)
+            } else {
+                (grafted, existing)
+            };
+            Tree::Node {
+                left: Box::new(left),
+                right: Box::new(right),
+                data: Some(split),
+            }
+        });
+        self.pane.replace(cursor.tree());
+        apply_sizes_from_splits(self.pane.as_ref().unwrap(), &self.size, header_rows);
+
+        let first_grafted = if request.target_is_second {
+            leaf + 1
+        } else {
+            leaf
+        };
+        let prior = self.get_active_pane();
+        self.active = first_grafted + grafted_active;
+        self.recency.tag(self.active);
+        self.advise_focus_change(prior);
+        if let Some(zoomed) = grafted_zoomed {
+            // It was zoomed in the tab it came from, which is gone.
+            zoomed.set_zoomed(false);
+        }
+
+        Mux::try_get().map(|mux| mux.notify(MuxNotification::TabResized(self.id)));
+        Ok(())
+    }
+
+    fn add_panes_to_stack(
+        &mut self,
+        target_pane_id: PaneId,
+        index: Option<usize>,
+        panes: Vec<Arc<dyn Pane>>,
+        show: PaneId,
+    ) -> anyhow::Result<()> {
+        let header_rows = self.require_header_rows()?;
+        let leaf = self.leaf_of(target_pane_id)?;
+        if !panes.iter().any(|pane| pane.pane_id() == show) {
+            anyhow::bail!("pane {} is not among the panes being added", show);
+        }
+        for pane in &panes {
+            if self.contains_pane(pane.pane_id()) {
+                anyhow::bail!("pane {} is already in tab {}", pane.pane_id(), self.id);
+            }
+        }
+        // The zoomed leaf's slot is the whole tab, whatever the splits say.
+        let slot = if self.zoomed_leaf_contains(target_pane_id) {
+            self.size
+        } else {
+            self.slot_of_leaf(leaf)
+                .ok_or_else(|| anyhow::anyhow!("tab {} has no leaf {}", self.id, leaf))?
+        };
+        // Size them all before any of them joins, so that a refusal leaves
+        // the tab as it was.
+        let member = member_size(&slot, header_rows);
+        for pane in &panes {
+            pane.resize(member)?;
+        }
+
+        self.edit_stack(leaf, |stack| {
+            let mut at = index.unwrap_or(stack.len()).min(stack.len());
+            for pane in panes {
+                stack.insert(at, pane);
+                at += 1;
+            }
+        });
+        // Activate before showing, as in move_pane_to_stack.
+        let prior = self.get_active_pane();
+        self.active = leaf;
+        self.recency.tag(leaf);
+        self.show_member(leaf, show);
+        self.advise_focus_change(prior);
+
+        Mux::try_get().map(|mux| mux.notify(MuxNotification::TabResized(self.id)));
+        Ok(())
     }
 
     fn split_and_insert(
@@ -2775,14 +3120,7 @@ impl TabInner {
 
             let tab_size = self.size;
             let header_rows = self.header_rows;
-            // Each side needs a member row below its header rows.
-            if split_info.first.rows < min_leaf_rows(header_rows)
-                || split_info.first.cols == 0
-                || split_info.second.rows < min_leaf_rows(header_rows)
-                || split_info.second.cols == 0
-                || split_info.top_of_second() + split_info.second.rows > tab_size.rows
-                || split_info.left_of_second() + split_info.second.cols > tab_size.cols
-            {
+            if !split_fits(&split_info, &tab_size, header_rows) {
                 log::error!(
                     "No space for split!!! {:#?} height={} width={} top_of_second={} left_of_second={} tab_size={:?}",
                     split_info,
@@ -4221,6 +4559,316 @@ mod test {
         let tab = three_leaf_tab();
         tab.rotate_clockwise();
         assert_eq!(layout(&tab), vec![s2, s0, s1]);
+    }
+
+    /// An 80x24 tab with `h` header rows split left/right at the default
+    /// 50%: pane `a` on the left, pane `b` (active) on the right.
+    fn horizontal_pair(h: usize, a: PaneId, b: PaneId) -> Tab {
+        let tab = Tab::with_header_rows(&size(24, 80), h);
+        tab.assign_pane(&FakePane::new(a, size(24, 80)));
+        let horz = SplitRequest {
+            direction: SplitDirection::Horizontal,
+            ..Default::default()
+        };
+        let split = tab.compute_split_size(0, horz).unwrap();
+        tab.split_and_insert(0, horz, FakePane::new(b, split.second))
+            .unwrap();
+        tab
+    }
+
+    fn single(h: usize, id: PaneId, sz: TerminalSize) -> Tab {
+        let tab = Tab::with_header_rows(&sz, h);
+        tab.assign_pane(&FakePane::new(id, sz));
+        tab
+    }
+
+    /// (members, visible, left, top, width, height) of every stack.
+    fn stack_layout(tab: &Tab) -> Vec<(Vec<PaneId>, usize, usize, usize, usize, usize)> {
+        tab.iter_stacks()
+            .iter()
+            .map(|s| (ids(&s.panes), s.visible, s.left, s.top, s.width, s.height))
+            .collect()
+    }
+
+    fn beside(direction: SplitDirection, after: bool) -> SplitRequest {
+        SplitRequest {
+            direction,
+            target_is_second: after,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn graft_puts_a_whole_tree_beside_the_target() {
+        let target = single(1, 1, size(24, 80));
+        let source = horizontal_pair(1, 2, 3); // [2 | 3], 3 active
+        let tree = source.take_tree().unwrap();
+        assert!(source.is_dead(), "a tab whose tree was taken has no panes");
+
+        target
+            .graft(1, beside(SplitDirection::Horizontal, true), tree)
+            .map_err(|(err, _)| err)
+            .unwrap();
+
+        let stacks = target.iter_stacks();
+        assert_eq!(
+            stacks.iter().map(|s| ids(&s.panes)).collect::<Vec<_>>(),
+            vec![vec![1], vec![2], vec![3]]
+        );
+        // The target keeps the left half; the grafted tree fills the right
+        // half, its own split kept.
+        assert_eq!((stacks[0].left, stacks[0].width), (0, 39));
+        assert_eq!(stacks[1].left, 40);
+        assert_eq!(stacks[1].width + 1 + stacks[2].width, 40);
+        assert_eq!(stacks[2].left, stacks[1].left + stacks[1].width + 1);
+        assert!(stacks.iter().all(|s| s.height == 24));
+        // Every member is sized for its new slot.
+        for s in &stacks {
+            for p in &s.panes {
+                assert_eq!(
+                    current_size(p),
+                    member_size(&slot_of(s), 1),
+                    "pane {}",
+                    p.pane_id()
+                );
+            }
+        }
+        assert_eq!(
+            target.get_active_pane().unwrap().pane_id(),
+            3,
+            "the grafted tree's active pane becomes the active pane"
+        );
+    }
+
+    fn slot_of(s: &PositionedStack) -> TerminalSize {
+        TerminalSize {
+            rows: s.height,
+            cols: s.width,
+            pixel_width: s.pixel_width,
+            pixel_height: s.pixel_height,
+            dpi: 96,
+        }
+    }
+
+    #[test]
+    fn graft_before_the_target_puts_the_tree_first() {
+        let target = single(1, 1, size(24, 80));
+        let source = single(1, 2, size(24, 80));
+        target
+            .graft(
+                1,
+                beside(SplitDirection::Horizontal, false),
+                source.take_tree().unwrap(),
+            )
+            .map_err(|(err, _)| err)
+            .unwrap();
+        assert_eq!(
+            target
+                .iter_stacks()
+                .iter()
+                .map(|s| (ids(&s.panes), s.left))
+                .collect::<Vec<_>>(),
+            vec![(vec![2], 0), (vec![1], 41)]
+        );
+        assert_eq!(target.get_active_pane().unwrap().pane_id(), 2);
+
+        let target = single(1, 1, size(24, 80));
+        let source = single(1, 2, size(24, 80));
+        target
+            .graft(
+                1,
+                beside(SplitDirection::Vertical, false),
+                source.take_tree().unwrap(),
+            )
+            .map_err(|(err, _)| err)
+            .unwrap();
+        let stacks = target.iter_stacks();
+        assert_eq!(
+            (ids(&stacks[0].panes), ids(&stacks[1].panes)),
+            (vec![2], vec![1])
+        );
+        assert!(stacks[0].top < stacks[1].top, "the tree goes on top");
+    }
+
+    #[test]
+    fn graft_targets_a_leaf_inside_a_split() {
+        let target = horizontal_pair(1, 1, 2); // [1 | 2]
+        let source = single(1, 3, size(24, 80));
+        target
+            .graft(
+                1,
+                beside(SplitDirection::Vertical, true),
+                source.take_tree().unwrap(),
+            )
+            .map_err(|(err, _)| err)
+            .unwrap();
+        let stacks = target.iter_stacks();
+        assert_eq!(
+            stacks.iter().map(|s| ids(&s.panes)).collect::<Vec<_>>(),
+            vec![vec![1], vec![3], vec![2]],
+            "pane 3 goes below pane 1, in the left column"
+        );
+        assert_eq!((stacks[1].left, stacks[1].width), (0, 39));
+        assert!(stacks[1].top > stacks[0].top);
+        assert_eq!(stacks[2].height, 24, "the right column is untouched");
+    }
+
+    #[test]
+    fn graft_refuses_a_tree_that_does_not_fit_and_hands_it_back() {
+        // Two stacked leaves need 2 + 1 + 2 rows; this tab has 4.
+        let target = single(1, 1, size(4, 80));
+        let before = stack_layout(&target);
+        let source = horizontal_pair(1, 2, 3);
+        let source_before = stack_layout(&source);
+        let tree = source.take_tree().unwrap();
+
+        let (err, tree) = target
+            .graft(1, beside(SplitDirection::Vertical, true), tree)
+            .unwrap_err();
+        assert!(err.to_string().contains("space"), "{:#}", err);
+        assert_eq!(stack_layout(&target), before);
+
+        source.restore_tree(tree);
+        assert_eq!(stack_layout(&source), source_before);
+        assert_eq!(source.get_active_pane().unwrap().pane_id(), 3);
+    }
+
+    #[test]
+    fn graft_refuses_a_stack_into_a_tab_without_header_rows() {
+        let target = single(0, 1, size(24, 80));
+        let source = single(1, 5, size(24, 80)); // one leaf holding 5 and 6
+        source
+            .add_pane_to_stack(5, None, FakePane::new(6, size(24, 80)))
+            .unwrap();
+        let (err, _tree) = target
+            .graft(
+                1,
+                beside(SplitDirection::Horizontal, true),
+                source.take_tree().unwrap(),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("header rows"), "{:#}", err);
+        assert_eq!(ids(&target.iter_all_panes()), vec![1]);
+
+        // Single-member leaves are fine: they lose nothing.
+        let source = horizontal_pair(1, 2, 3);
+        target
+            .graft(
+                1,
+                beside(SplitDirection::Horizontal, true),
+                source.take_tree().unwrap(),
+            )
+            .map_err(|(err, _)| err)
+            .unwrap();
+        let stacks = target.iter_stacks();
+        assert_eq!(stacks.len(), 3);
+        for s in &stacks {
+            assert_eq!(current_size(&s.panes[0]), member_size(&slot_of(s), 0));
+        }
+    }
+
+    #[test]
+    fn graft_into_a_zoomed_tab_unzooms_it_first() {
+        let target = horizontal_pair(1, 1, 2);
+        target.set_zoomed(true);
+        target
+            .graft(
+                1,
+                beside(SplitDirection::Vertical, true),
+                single(1, 3, size(24, 80)).take_tree().unwrap(),
+            )
+            .map_err(|(err, _)| err)
+            .unwrap();
+        assert!(target.get_zoomed_pane().is_none());
+        assert_eq!(target.iter_stacks().len(), 3);
+    }
+
+    #[test]
+    fn a_failed_graft_leaves_a_zoomed_tab_zoomed() {
+        let target = Tab::with_header_rows(&size(4, 80), 1);
+        target.assign_pane(&FakePane::new(1, size(4, 80)));
+        let horz = SplitRequest {
+            direction: SplitDirection::Horizontal,
+            ..Default::default()
+        };
+        let split = target.compute_split_size(0, horz).unwrap();
+        target
+            .split_and_insert(0, horz, FakePane::new(2, split.second))
+            .unwrap();
+        target.set_zoomed(true);
+        let (_err, _tree) = target
+            .graft(
+                2,
+                beside(SplitDirection::Vertical, true),
+                single(1, 3, size(24, 80)).take_tree().unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(target.get_zoomed_pane().unwrap().pane_id(), 2);
+        assert_eq!(target.iter_stacks().len(), 1, "zoomed: one stack shown");
+    }
+
+    #[test]
+    fn take_and_restore_tree_round_trips() {
+        let source = horizontal_pair(1, 2, 3);
+        let p2 = source.iter_all_panes()[0].clone();
+        source.set_active_pane(&p2);
+        let before = stack_layout(&source);
+        let tree = source.take_tree().unwrap();
+        assert_eq!(ids(&tree.panes()), vec![2, 3]);
+        assert_eq!(tree.active_pane().unwrap().pane_id(), 2);
+        source.restore_tree(tree);
+        assert_eq!(stack_layout(&source), before);
+        assert_eq!(source.get_active_pane().unwrap().pane_id(), 2);
+        assert!(!source.is_dead());
+    }
+
+    #[test]
+    fn add_panes_to_stack_inserts_in_order_and_shows_one() {
+        let target = horizontal_pair(1, 1, 4); // [1 | 4], 4 active
+        let p2 = FakePane::new(2, size(24, 80));
+        let p3 = FakePane::new(3, size(24, 80));
+        target
+            .add_panes_to_stack(1, Some(1), vec![Arc::clone(&p2), Arc::clone(&p3)], 3)
+            .unwrap();
+        let stacks = target.iter_stacks();
+        assert_eq!(
+            (ids(&stacks[0].panes), stacks[0].visible),
+            (vec![1, 2, 3], 2)
+        );
+        assert_eq!(target.get_active_pane().unwrap().pane_id(), 3);
+        assert_eq!(current_size(&p2), member_size(&slot_of(&stacks[0]), 1));
+        assert_eq!(current_size(&p3), member_size(&slot_of(&stacks[0]), 1));
+
+        // No index means at the end.
+        target
+            .add_panes_to_stack(4, None, vec![FakePane::new(5, size(24, 80))], 5)
+            .unwrap();
+        assert_eq!(ids(&target.iter_stacks()[1].panes), vec![4, 5]);
+    }
+
+    #[test]
+    fn add_panes_to_stack_is_all_or_nothing() {
+        let target = horizontal_pair(1, 1, 4);
+        let before = stack_layout(&target);
+        let err = target
+            .add_panes_to_stack(
+                1,
+                None,
+                vec![
+                    FakePane::new(2, size(24, 80)),
+                    FakePane::with_failing_resize(3, size(24, 80)),
+                ],
+                2,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("refuses"), "{:#}", err);
+        assert_eq!(stack_layout(&target), before);
+
+        let headerless = single(0, 1, size(24, 80));
+        assert!(headerless
+            .add_panes_to_stack(1, None, vec![FakePane::new(2, size(24, 80))], 2)
+            .is_err());
+        assert_eq!(ids(&headerless.iter_all_panes()), vec![1]);
     }
 
     fn is_send_and_sync<T: Send + Sync>() -> bool {

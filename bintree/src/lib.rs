@@ -543,6 +543,14 @@ impl<L, N> Cursor<L, N> {
         }
     }
 
+    /// Replace whatever is at the current position, leaf or subtree, with
+    /// what `f` makes of it. The cursor position remains unchanged.
+    pub fn map_subtree(mut self, f: impl FnOnce(Tree<L, N>) -> Tree<L, N>) -> Self {
+        let current = std::mem::replace(&mut *self.it, Tree::Empty);
+        *self.it = f(current);
+        self
+    }
+
     /// Consume the cursor and return the root of the Tree
     pub fn tree(mut self) -> Tree<L, N> {
         loop {
@@ -557,6 +565,41 @@ impl<L, N> Cursor<L, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn map_subtree_replaces_what_is_at_the_cursor() {
+        let t: Tree<i32, i32> = Tree::new()
+            .cursor()
+            .assign_top(1)
+            .unwrap()
+            .split_leaf_and_insert_right(2)
+            .unwrap()
+            .tree();
+
+        let t = t
+            .cursor()
+            .go_to_nth_leaf(0)
+            .unwrap()
+            .map_subtree(|leaf| Tree::Node {
+                left: Box::new(Tree::Leaf(3)),
+                right: Box::new(leaf),
+                data: Some(7),
+            })
+            .tree();
+
+        assert_eq!(
+            t,
+            Tree::Node {
+                left: Box::new(Tree::Node {
+                    left: Box::new(Tree::Leaf(3)),
+                    right: Box::new(Tree::Leaf(1)),
+                    data: Some(7),
+                }),
+                right: Box::new(Tree::Leaf(2)),
+                data: None,
+            }
+        );
+    }
 
     #[test]
     fn split_and_split_and_iterate() {

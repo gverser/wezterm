@@ -384,7 +384,7 @@ impl UserData for MuxPane {
                 .resolve_pane_id(this.0)
                 .ok_or_else(|| mlua::Error::external(format!("pane {} not found", this.0)))?;
             let (tab, window) = mux
-                .move_pane_to_new_tab(this.0, Some(window_id), None)
+                .move_pane_to_new_tab(this.0, Some(window_id), None, None)
                 .await
                 .map_err(|e| mlua::Error::external(format!("{:#?}", e)))?;
 
@@ -396,7 +396,7 @@ impl UserData for MuxPane {
             |_lua, this, workspace: Option<String>| async move {
                 let mux = Mux::get();
                 let (tab, window) = mux
-                    .move_pane_to_new_tab(this.0, None, workspace)
+                    .move_pane_to_new_tab(this.0, None, workspace, None)
                     .await
                     .map_err(|e| mlua::Error::external(format!("{:#?}", e)))?;
 

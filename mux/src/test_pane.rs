@@ -15,6 +15,7 @@ use wezterm_term::{KeyCode, KeyModifiers, Line, MouseEvent, StableRowIndex, Term
 
 pub(crate) struct FakePane {
     id: PaneId,
+    domain: DomainId,
     size: Mutex<TerminalSize>,
     focus: Mutex<Option<bool>>,
     fail_resize: Mutex<bool>,
@@ -24,8 +25,14 @@ pub(crate) struct FakePane {
 
 impl FakePane {
     pub(crate) fn new(id: PaneId, size: TerminalSize) -> Arc<dyn Pane> {
+        Self::in_domain(id, size, 1)
+    }
+
+    /// A pane that says it belongs to `domain`.
+    pub(crate) fn in_domain(id: PaneId, size: TerminalSize, domain: DomainId) -> Arc<dyn Pane> {
         Arc::new(Self {
             id,
+            domain,
             size: Mutex::new(size),
             focus: Mutex::new(None),
             fail_resize: Mutex::new(false),
@@ -38,6 +45,7 @@ impl FakePane {
     pub(crate) fn with_failing_resize(id: PaneId, size: TerminalSize) -> Arc<dyn Pane> {
         Arc::new(Self {
             id,
+            domain: 1,
             size: Mutex::new(size),
             focus: Mutex::new(None),
             fail_resize: Mutex::new(true),
@@ -208,7 +216,7 @@ impl Pane for FakePane {
         unimplemented!()
     }
     fn domain_id(&self) -> DomainId {
-        1
+        self.domain
     }
     fn is_mouse_grabbed(&self) -> bool {
         false
@@ -218,5 +226,51 @@ impl Pane for FakePane {
     }
     fn get_current_working_dir(&self, _policy: CachePolicy) -> Option<Url> {
         None
+    }
+}
+
+/// A domain that never spawns anything; it exists so that the mux can find
+/// a domain for `FakePane`s and run its default move implementations.
+pub(crate) struct TestDomain {
+    id: DomainId,
+    name: String,
+}
+
+impl TestDomain {
+    pub(crate) fn new(id: DomainId) -> Arc<dyn crate::domain::Domain> {
+        Arc::new(Self {
+            id,
+            name: format!("test{}", id),
+        })
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl crate::domain::Domain for TestDomain {
+    async fn spawn_pane(
+        &self,
+        _size: TerminalSize,
+        _command: Option<portable_pty::CommandBuilder>,
+        _command_dir: Option<String>,
+    ) -> anyhow::Result<Arc<dyn Pane>> {
+        anyhow::bail!("TestDomain does not spawn")
+    }
+    fn detachable(&self) -> bool {
+        false
+    }
+    fn domain_id(&self) -> DomainId {
+        self.id
+    }
+    fn domain_name(&self) -> &str {
+        &self.name
+    }
+    async fn attach(&self, _window_id: Option<crate::WindowId>) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn detach(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn state(&self) -> crate::domain::DomainState {
+        crate::domain::DomainState::Attached
     }
 }

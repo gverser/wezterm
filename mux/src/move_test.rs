@@ -1,0 +1,472 @@
+//! Moves between tabs and windows, through the whole `Mux`: these need the
+//! global mux, so they run one at a time.
+use crate::domain::{DomainId, SplitSource};
+use crate::pane::PaneId;
+use crate::tab::{SplitDirection, SplitRequest, Tab, TabDest, TabId};
+use crate::test_pane::*;
+use crate::{Mux, WindowId};
+use config::keyassignment::SpawnTabDomain;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use wezterm_term::TerminalSize;
+
+const D1: DomainId = 9001;
+const D2: DomainId = 9002;
+
+static LOCK: Mutex<()> = Mutex::new(());
+
+struct Fixture {
+    mux: Arc<Mux>,
+    _guard: MutexGuard<'static, ()>,
+}
+
+fn fixture() -> Fixture {
+    let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    static SCHEDULER: OnceLock<()> = OnceLock::new();
+    SCHEDULER.get_or_init(|| {
+        // Dropping a window builder schedules a prune on the main thread;
+        // nothing here runs the queue, so give it somewhere to go.
+        if !promise::spawn::is_scheduler_configured() {
+            std::mem::forget(promise::spawn::SimpleExecutor::new());
+        }
+    });
+    let mux = Arc::new(Mux::new(None));
+    mux.add_domain(&TestDomain::new(D1));
+    mux.add_domain(&TestDomain::new(D2));
+    Mux::set_mux(&mux);
+    Fixture { mux, _guard: guard }
+}
+
+fn sz() -> TerminalSize {
+    size(24, 80)
+}
+
+fn right() -> SplitRequest {
+    SplitRequest {
+        direction: SplitDirection::Horizontal,
+        target_is_second: true,
+        ..Default::default()
+    }
+}
+
+/// A tab in domain `domain` with one leaf per id, each split off to the
+/// right of the one before; the last one is active.
+fn tab_in(f: &Fixture, domain: DomainId, header_rows: usize, pane_ids: &[PaneId]) -> Arc<Tab> {
+    tab_sized(f, domain, header_rows, sz(), pane_ids)
+}
+
+fn tab_sized(
+    f: &Fixture,
+    domain: DomainId,
+    header_rows: usize,
+    tab_size: TerminalSize,
+    pane_ids: &[PaneId],
+) -> Arc<Tab> {
+    let tab = Arc::new(Tab::with_header_rows(&tab_size, header_rows));
+    tab.assign_pane(&FakePane::in_domain(pane_ids[0], tab_size, domain));
+    for (leaf, id) in pane_ids.iter().enumerate().skip(1) {
+        let split = tab.compute_split_size(leaf - 1, right()).unwrap();
+        tab.split_and_insert(
+            leaf - 1,
+            right(),
+            FakePane::in_domain(*id, split.second, domain),
+        )
+        .unwrap();
+    }
+    f.mux.add_tab_no_panes(&tab);
+    for pane in tab.iter_all_panes() {
+        f.mux.add_pane(&pane).unwrap();
+    }
+    tab
+}
+
+fn window_with(f: &Fixture, tabs: &[&Arc<Tab>]) -> WindowId {
+    let builder = f.mux.new_empty_window(None, None);
+    let window_id = *builder;
+    for tab in tabs {
+        f.mux.add_tab_to_window(tab, window_id).unwrap();
+    }
+    window_id
+}
+
+fn tabs_of(f: &Fixture, window_id: WindowId) -> Vec<TabId> {
+    f.mux
+        .get_window(window_id)
+        .unwrap()
+        .iter()
+        .map(|tab| tab.tab_id())
+        .collect()
+}
+
+fn active_tab_of(f: &Fixture, window_id: WindowId) -> TabId {
+    f.mux
+        .get_window(window_id)
+        .unwrap()
+        .get_active()
+        .unwrap()
+        .tab_id()
+}
+
+fn leaves_of(tab: &Tab) -> Vec<Vec<PaneId>> {
+    tab.iter_stacks().iter().map(|s| ids(&s.panes)).collect()
+}
+
+fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
+    promise::spawn::block_on(f)
+}
+
+#[test]
+fn move_tab_into_another_window_at_an_index() {
+    let f = fixture();
+    let a = tab_in(&f, D1, 1, &[1]);
+    let b = tab_in(&f, D1, 1, &[2]);
+    let c = tab_in(&f, D1, 1, &[3]);
+    let d = tab_in(&f, D1, 1, &[4]);
+    let w1 = window_with(&f, &[&a, &b]);
+    let w2 = window_with(&f, &[&c, &d]);
+
+    let landed = block_on(f.mux.move_tab(
+        a.tab_id(),
+        TabDest::Window {
+            window_id: Some(w2),
+            index: 1,
+            workspace: None,
+        },
+    ))
+    .unwrap();
+
+    assert_eq!(landed, w2);
+    assert_eq!(tabs_of(&f, w2), vec![c.tab_id(), a.tab_id(), d.tab_id()]);
+    assert_eq!(active_tab_of(&f, w2), a.tab_id());
+    assert_eq!(tabs_of(&f, w1), vec![b.tab_id()]);
+    assert_eq!(leaves_of(&a), vec![vec![1]], "the tab itself is unchanged");
+}
+
+#[test]
+fn moving_the_last_tab_out_closes_its_window() {
+    let f = fixture();
+    let a = tab_in(&f, D1, 1, &[1]);
+    let c = tab_in(&f, D1, 1, &[3]);
+    let w1 = window_with(&f, &[&a]);
+    let w2 = window_with(&f, &[&c]);
+
+    block_on(f.mux.move_tab(
+        a.tab_id(),
+        TabDest::Window {
+            window_id: Some(w2),
+            index: 5,
+            workspace: None,
+        },
+    ))
+    .unwrap();
+
+    assert_eq!(
+        tabs_of(&f, w2),
+        vec![c.tab_id(), a.tab_id()],
+        "an index past the end appends"
+    );
+    assert!(f.mux.get_window(w1).is_none());
+}
+
+#[test]
+fn move_tab_into_a_new_window_in_a_workspace() {
+    let f = fixture();
+    let a = tab_in(&f, D1, 1, &[1]);
+    let b = tab_in(&f, D1, 1, &[2]);
+    let w1 = window_with(&f, &[&a, &b]);
+
+    let landed = block_on(f.mux.move_tab(
+        b.tab_id(),
+        TabDest::Window {
+            window_id: None,
+            index: 0,
+            workspace: Some("session-x".to_string()),
+        },
+    ))
+    .unwrap();
+
+    assert_ne!(landed, w1);
+    assert_eq!(tabs_of(&f, landed), vec![b.tab_id()]);
+    assert_eq!(
+        f.mux.get_window(landed).unwrap().get_workspace(),
+        "session-x"
+    );
+    assert_eq!(tabs_of(&f, w1), vec![a.tab_id()]);
+}
+
+#[test]
+fn move_tab_beside_a_pane_grafts_the_whole_tree() {
+    let f = fixture();
+    let a = tab_in(&f, D1, 1, &[1]);
+    let b = tab_in(&f, D1, 1, &[2, 3]);
+    let w1 = window_with(&f, &[&a, &b]);
+
+    let landed = block_on(f.mux.move_tab(
+        b.tab_id(),
+        TabDest::Split {
+            pane_id: 1,
+            request: right(),
+        },
+    ))
+    .unwrap();
+
+    assert_eq!(landed, w1);
+    assert_eq!(leaves_of(&a), vec![vec![1], vec![2], vec![3]]);
+    assert_eq!(a.get_active_pane().unwrap().pane_id(), 3);
+    assert!(
+        f.mux.get_tab(b.tab_id()).is_none(),
+        "the emptied tab is gone"
+    );
+    assert_eq!(tabs_of(&f, w1), vec![a.tab_id()]);
+    assert!(
+        f.mux.get_pane(2).is_some() && f.mux.get_pane(3).is_some(),
+        "the moved panes live on"
+    );
+    assert_eq!(active_tab_of(&f, w1), a.tab_id());
+}
+
+#[test]
+fn move_tab_into_a_stack_flattens_it() {
+    let f = fixture();
+    let a = tab_in(&f, D1, 1, &[1]);
+    let b = tab_in(&f, D1, 1, &[2, 3]);
+    let w1 = window_with(&f, &[&a, &b]);
+
+    block_on(f.mux.move_tab(
+        b.tab_id(),
+        TabDest::Stack {
+            pane_id: 1,
+            index: 1,
+        },
+    ))
+    .unwrap();
+
+    let stacks = a.iter_stacks();
+    assert_eq!(
+        (ids(&stacks[0].panes), stacks[0].visible),
+        (vec![1, 2, 3], 2)
+    );
+    assert_eq!(a.get_active_pane().unwrap().pane_id(), 3);
+    assert!(f.mux.get_tab(b.tab_id()).is_none());
+    assert_eq!(tabs_of(&f, w1), vec![a.tab_id()]);
+}
+
+#[test]
+fn a_refused_tab_move_changes_nothing() {
+    let f = fixture();
+    let tiny = tab_sized(&f, D1, 1, size(4, 80), &[1]);
+    let b = tab_in(&f, D1, 1, &[2, 3]);
+    let w1 = window_with(&f, &[&tiny, &b]);
+    let before = leaves_of(&b);
+
+    let err = block_on(f.mux.move_tab(
+        b.tab_id(),
+        TabDest::Split {
+            pane_id: 1,
+            request: SplitRequest {
+                direction: SplitDirection::Vertical,
+                target_is_second: true,
+                ..Default::default()
+            },
+        },
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains("space"), "{:#}", err);
+    assert_eq!(leaves_of(&b), before);
+    assert_eq!(b.get_active_pane().unwrap().pane_id(), 3);
+    assert_eq!(leaves_of(&tiny), vec![vec![1]]);
+    assert_eq!(tabs_of(&f, w1), vec![tiny.tab_id(), b.tab_id()]);
+}
+
+#[test]
+fn move_tab_rejects_a_target_inside_itself() {
+    let f = fixture();
+    let b = tab_in(&f, D1, 1, &[2, 3]);
+    let _w1 = window_with(&f, &[&b]);
+    assert!(block_on(f.mux.move_tab(
+        b.tab_id(),
+        TabDest::Split {
+            pane_id: 2,
+            request: right(),
+        },
+    ))
+    .is_err());
+    assert_eq!(leaves_of(&b), vec![vec![2], vec![3]]);
+}
+
+#[test]
+fn move_tab_rejects_a_target_in_another_domain() {
+    let f = fixture();
+    let a = tab_in(&f, D1, 1, &[1]);
+    let b = tab_in(&f, D2, 1, &[2]);
+    let _w1 = window_with(&f, &[&a, &b]);
+    let err = block_on(f.mux.move_tab(
+        b.tab_id(),
+        TabDest::Stack {
+            pane_id: 1,
+            index: 0,
+        },
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains("domain"), "{:#}", err);
+    assert!(f.mux.get_tab(b.tab_id()).is_some());
+    assert_eq!(leaves_of(&a), vec![vec![1]]);
+}
+
+#[test]
+fn move_pane_to_a_stack_in_another_tab() {
+    let f = fixture();
+    let a = tab_in(&f, D1, 1, &[1]);
+    let b = tab_in(&f, D1, 1, &[2, 3]);
+    let _w1 = window_with(&f, &[&a, &b]);
+
+    block_on(f.mux.move_pane_to_stack(3, 1, 1)).unwrap();
+
+    assert_eq!(leaves_of(&a), vec![vec![1, 3]]);
+    assert_eq!(a.get_active_pane().unwrap().pane_id(), 3);
+    assert_eq!(leaves_of(&b), vec![vec![2]]);
+}
+
+#[test]
+fn moving_the_last_pane_of_a_tab_to_a_stack_removes_the_tab() {
+    let f = fixture();
+    let a = tab_in(&f, D1, 1, &[1]);
+    let b = tab_in(&f, D1, 1, &[2]);
+    let w1 = window_with(&f, &[&a, &b]);
+
+    block_on(f.mux.move_pane_to_stack(2, 1, 0)).unwrap();
+
+    assert_eq!(leaves_of(&a), vec![vec![2, 1]]);
+    assert!(f.mux.get_tab(b.tab_id()).is_none());
+    assert_eq!(tabs_of(&f, w1), vec![a.tab_id()]);
+}
+
+#[test]
+fn a_refused_cross_tab_stack_move_changes_nothing() {
+    let f = fixture();
+    let a = tab_in(&f, D1, 0, &[1]); // no header rows: no stacks
+    let b = tab_in(&f, D1, 1, &[2, 3]);
+    let _w1 = window_with(&f, &[&a, &b]);
+    assert!(block_on(f.mux.move_pane_to_stack(3, 1, 0)).is_err());
+    assert_eq!(leaves_of(&a), vec![vec![1]]);
+    assert_eq!(leaves_of(&b), vec![vec![2], vec![3]]);
+
+    let c = tab_in(&f, D2, 1, &[4]);
+    let _w2 = window_with(&f, &[&c]);
+    let err = block_on(f.mux.move_pane_to_stack(3, 4, 0)).unwrap_err();
+    assert!(err.to_string().contains("domain"), "{:#}", err);
+    assert_eq!(leaves_of(&b), vec![vec![2], vec![3]]);
+}
+
+#[test]
+fn the_tab_holding_a_pane_is_found_from_a_stale_hint() {
+    let f = fixture();
+    let a = tab_in(&f, D1, 1, &[1]);
+    let b = tab_in(&f, D1, 1, &[2, 3]);
+    let _w1 = window_with(&f, &[&a, &b]);
+    assert_eq!(
+        f.mux.tab_holding_pane(3, b.tab_id()).unwrap().tab_id(),
+        b.tab_id()
+    );
+
+    block_on(f.mux.move_pane_to_stack(3, 1, 0)).unwrap();
+
+    assert_eq!(
+        f.mux.tab_holding_pane(3, b.tab_id()).unwrap().tab_id(),
+        a.tab_id(),
+        "the hint names the tab the pane has left"
+    );
+    assert_eq!(
+        f.mux.tab_holding_pane(3, 98765).unwrap().tab_id(),
+        a.tab_id()
+    );
+    assert!(f.mux.tab_holding_pane(12345, a.tab_id()).is_none());
+}
+
+#[test]
+fn move_pane_to_a_new_tab_at_an_index() {
+    let f = fixture();
+    let a = tab_in(&f, D1, 1, &[1]);
+    let b = tab_in(&f, D1, 1, &[2, 3]);
+    let w1 = window_with(&f, &[&a, &b]);
+
+    let (tab, window_id) =
+        block_on(f.mux.move_pane_to_new_tab(3, Some(w1), None, Some(1))).unwrap();
+
+    assert_eq!(window_id, w1);
+    assert_eq!(tabs_of(&f, w1), vec![a.tab_id(), tab.tab_id(), b.tab_id()]);
+    assert_eq!(leaves_of(&tab), vec![vec![3]]);
+    assert_eq!(leaves_of(&b), vec![vec![2]]);
+}
+
+#[test]
+fn split_pane_moves_a_pane_in_from_another_tab() {
+    let f = fixture();
+    let a = tab_in(&f, D1, 1, &[1]);
+    let b = tab_in(&f, D1, 1, &[2, 3]);
+    let _w1 = window_with(&f, &[&a, &b]);
+
+    block_on(f.mux.split_pane(
+        1,
+        right(),
+        SplitSource::MovePane(3),
+        SpawnTabDomain::CurrentPaneDomain,
+    ))
+    .unwrap();
+
+    assert_eq!(leaves_of(&a), vec![vec![1], vec![3]]);
+    assert_eq!(leaves_of(&b), vec![vec![2]]);
+}
+
+#[test]
+fn a_refused_split_move_keeps_the_pane_where_it_was() {
+    let f = fixture();
+    let tiny = tab_sized(&f, D1, 1, size(4, 80), &[1]);
+    let b = tab_in(&f, D1, 1, &[2, 3]);
+    let _w1 = window_with(&f, &[&tiny, &b]);
+    let below = SplitRequest {
+        direction: SplitDirection::Vertical,
+        target_is_second: true,
+        ..Default::default()
+    };
+
+    assert!(block_on(f.mux.split_pane(
+        1,
+        below,
+        SplitSource::MovePane(3),
+        SpawnTabDomain::CurrentPaneDomain,
+    ))
+    .is_err());
+    assert_eq!(leaves_of(&b), vec![vec![2], vec![3]], "pane 3 stays");
+    assert_eq!(leaves_of(&tiny), vec![vec![1]]);
+
+    // Within one tab too: the pane must not be taken out first.
+    let tiny2 = tab_sized(&f, D1, 1, size(4, 80), &[4, 5]);
+    let _w2 = window_with(&f, &[&tiny2]);
+    assert!(block_on(f.mux.split_pane(
+        4,
+        below,
+        SplitSource::MovePane(5),
+        SpawnTabDomain::CurrentPaneDomain,
+    ))
+    .is_err());
+    assert_eq!(leaves_of(&tiny2), vec![vec![4], vec![5]]);
+}
+
+#[test]
+fn split_pane_refuses_to_move_a_pane_from_another_domain() {
+    let f = fixture();
+    let a = tab_in(&f, D1, 1, &[1]);
+    let b = tab_in(&f, D2, 1, &[2, 3]);
+    let _w1 = window_with(&f, &[&a, &b]);
+    let err = match block_on(f.mux.split_pane(
+        1,
+        right(),
+        SplitSource::MovePane(3),
+        SpawnTabDomain::CurrentPaneDomain,
+    )) {
+        Ok(_) => panic!("moved a pane across domains"),
+        Err(err) => err,
+    };
+    assert!(err.to_string().contains("domain"), "{:#}", err);
+    assert_eq!(leaves_of(&b), vec![vec![2], vec![3]]);
+}

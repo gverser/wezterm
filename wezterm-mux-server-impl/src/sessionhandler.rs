@@ -579,9 +579,11 @@ impl SessionHandler {
                             let pane = mux
                                 .get_pane(pane_id)
                                 .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
+                            // The client names the tab it last saw the pane
+                            // in, which is stale once the pane has moved.
                             let tab = mux
-                                .get_tab(containing_tab_id)
-                                .ok_or_else(|| anyhow!("no such tab {}", containing_tab_id))?;
+                                .tab_holding_pane(pane_id, containing_tab_id)
+                                .ok_or_else(|| anyhow!("no tab holds pane {}", pane_id))?;
                             // Zoom belongs to a leaf: the client may ask about
                             // any member of the zoomed leaf, not just the one
                             // this side last saw zoomed.
@@ -673,9 +675,10 @@ impl SessionHandler {
                                 .get_pane(pane_id)
                                 .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
                             pane.resize(size)?;
+                            // As for SetPaneZoomed: the tab may be stale.
                             let tab = mux
-                                .get_tab(containing_tab_id)
-                                .ok_or_else(|| anyhow!("no such tab {}", containing_tab_id))?;
+                                .tab_holding_pane(pane_id, containing_tab_id)
+                                .ok_or_else(|| anyhow!("no tab holds pane {}", pane_id))?;
                             tab.rebuild_splits_sizes_from_contained_panes();
                             Ok(Pdu::UnitResponse(UnitResponse {}))
                         },
@@ -775,6 +778,14 @@ impl SessionHandler {
                 let client_id = self.client_id.clone();
                 spawn_into_main_thread(async move {
                     schedule_move_pane_to_stack(request, send_response, client_id);
+                })
+                .detach();
+            }
+
+            Pdu::MoveTab(request) => {
+                let client_id = self.client_id.clone();
+                spawn_into_main_thread(async move {
+                    schedule_move_tab(request, send_response, client_id);
                 })
                 .detach();
             }
@@ -1056,6 +1067,7 @@ impl SessionHandler {
             | Pdu::TabResized { .. }
             | Pdu::GetImageCellResponse { .. }
             | Pdu::MovePaneToNewTabResponse { .. }
+            | Pdu::MoveTabResponse { .. }
             | Pdu::TabAddedToWindow { .. }
             | Pdu::GetPaneRenderableDimensionsResponse { .. }
             | Pdu::ErrorResponse { .. } => {
@@ -1167,6 +1179,7 @@ async fn move_pane(
             request.pane_id,
             request.window_id,
             request.workspace_for_new_window,
+            request.index,
         )
         .await?;
 
@@ -1249,4 +1262,23 @@ async fn move_pane_to_stack(
         .await?;
 
     Ok::<Pdu, anyhow::Error>(Pdu::UnitResponse(UnitResponse {}))
+}
+
+// Same shim as schedule_split_pane.
+fn schedule_move_tab<SND>(request: MoveTab, send_response: SND, client_id: Option<Arc<ClientId>>)
+where
+    SND: Fn(anyhow::Result<Pdu>) + 'static,
+{
+    promise::spawn::spawn(async move { send_response(move_tab(request, client_id).await) })
+        .detach();
+}
+
+async fn move_tab(request: MoveTab, client_id: Option<Arc<ClientId>>) -> anyhow::Result<Pdu> {
+    let mux = Mux::get();
+    // Attribute the change to the requesting client, as move_pane does.
+    let _identity = mux.with_identity(client_id);
+
+    let window_id = mux.move_tab(request.tab_id, request.dest).await?;
+
+    Ok::<Pdu, anyhow::Error>(Pdu::MoveTabResponse(MoveTabResponse { window_id }))
 }

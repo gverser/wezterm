@@ -58,6 +58,7 @@ impl MovePaneToNewTab {
                 pane_id,
                 window_id,
                 workspace_for_new_window: self.workspace.clone(),
+                index: None,
             })
             .await?;
 

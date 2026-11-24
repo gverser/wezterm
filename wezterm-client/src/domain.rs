@@ -2,13 +2,15 @@ use crate::client::Client;
 use crate::pane::ClientPane;
 use anyhow::{anyhow, bail};
 use async_trait::async_trait;
-use codec::{ListPanesResponse, SpawnV2, SplitPane};
+use codec::{ListPanesResponse, MoveTab, SpawnV2, SplitPane};
 use config::keyassignment::SpawnTabDomain;
 use config::{SshDomain, TlsDomainClient, UnixDomain};
 use mux::connui::{ConnectionUI, ConnectionUIParams};
 use mux::domain::{alloc_domain_id, Domain, DomainId, DomainState, SplitSource};
 use mux::pane::{Pane, PaneId};
-use mux::tab::{configured_header_rows, member_size, SplitRequest, Tab, TabId, MAX_HEADER_ROWS};
+use mux::tab::{
+    configured_header_rows, member_size, SplitRequest, Tab, TabDest, TabId, MAX_HEADER_ROWS,
+};
 use mux::window::WindowId;
 use mux::{Mux, MuxNotification};
 use portable_pty::CommandBuilder;
@@ -600,18 +602,25 @@ impl ClientDomain {
 
         // The remote panes the server has active, one per tab.
         let mut server_active = vec![];
+        // This domain's local tabs, each with the local window the server
+        // has it in, in the server's order; and the windows that got a tab.
+        let mut wanted: Vec<(WindowId, TabId)> = vec![];
+        let mut added: HashSet<WindowId> = HashSet::new();
 
         for (tabroot, tab_title) in panes.tabs.into_iter().zip(panes.tab_titles.iter()) {
+            let ids = tabroot.window_and_tab_ids();
+            if let Some((remote_window_id, remote_tab_id)) = ids {
+                // Still on the server, whatever else happens below.
+                remote_windows_to_forget.remove(&remote_window_id);
+                remote_tabs_to_forget.remove(&remote_tab_id);
+            }
             let root_size = match tabroot.root_size() {
                 Some(size) => size,
                 None => continue,
             };
 
-            if let Some((remote_window_id, remote_tab_id)) = tabroot.window_and_tab_ids() {
+            if let Some((remote_window_id, remote_tab_id)) = ids {
                 let tab;
-
-                remote_windows_to_forget.remove(&remote_window_id);
-                remote_tabs_to_forget.remove(&remote_tab_id);
 
                 if let Some(tab_id) = inner.remote_to_local_tab_id(remote_tab_id) {
                     match mux.get_tab(tab_id) {
@@ -649,7 +658,13 @@ impl ClientDomain {
                     remote_panes_to_forget.remove(&entry.pane_id);
                     if let Some(pane_id) = inner.remote_to_local_pane_id(entry.pane_id) {
                         match mux.get_pane(pane_id) {
-                            Some(pane) => pane,
+                            Some(pane) => {
+                                // The pane may have moved to another tab.
+                                if let Some(client_pane) = pane.downcast_ref::<ClientPane>() {
+                                    client_pane.set_remote_tab_id(entry.tab_id);
+                                }
+                                pane
+                            }
                             None => {
                                 // We likely decided that we hit EOF on the tab and
                                 // removed it from the mux.  Let's add it back, but
@@ -709,7 +724,9 @@ impl ClientDomain {
                     );
                     if window.idx_by_id(tab.tab_id()).is_none() {
                         window.push(&tab);
+                        added.insert(local_window_id);
                     }
+                    wanted.push((local_window_id, tab.tab_id()));
                     continue;
                 }
 
@@ -732,7 +749,14 @@ impl ClientDomain {
                             remote_window_id,
                             local_window_id,
                         );
-                        mux.add_tab_to_window(&tab, local_window_id)?;
+                        if mux
+                            .get_window(local_window_id)
+                            .map_or(true, |window| window.idx_by_id(tab.tab_id()).is_none())
+                        {
+                            mux.add_tab_to_window(&tab, local_window_id)?;
+                            added.insert(local_window_id);
+                        }
+                        wanted.push((local_window_id, tab.tab_id()));
                         primary_window_id.take();
                         continue;
                     }
@@ -746,6 +770,8 @@ impl ClientDomain {
                 let local_window_id = mux.new_empty_window(workspace.take(), position);
                 inner.record_remote_to_local_window_mapping(remote_window_id, *local_window_id);
                 mux.add_tab_to_window(&tab, *local_window_id)?;
+                added.insert(*local_window_id);
+                wanted.push((*local_window_id, tab.tab_id()));
             }
         }
 
@@ -763,6 +789,48 @@ impl ClientDomain {
             // it to focus; see focus_cache_after_resync.
             let mut focused = inner.focused_remote_pane_id.lock().unwrap();
             *focused = focus_cache_after_resync(*focused, &server_active);
+        }
+
+        // Bring the local windows in line with the server: a tab it moved to
+        // another window leaves the one it was in, a tab it no longer has goes
+        // (it may have been merged into another tab, whose local mirror now
+        // holds its panes), and where tabs came or went the server's order
+        // applies. Nothing else is reordered: a local reorder the server has
+        // not heard of yet must not be undone.
+        let stale: Vec<TabId> = remote_tabs_to_forget
+            .iter()
+            .filter_map(|remote_tab_id| inner.remote_to_local_tab_id(*remote_tab_id))
+            .collect();
+        let windows: Vec<(WindowId, Vec<TabId>)> = mux
+            .iter_windows()
+            .into_iter()
+            .filter_map(|window_id| {
+                let window = mux.get_window(window_id)?;
+                Some((window_id, window.iter().map(|tab| tab.tab_id()).collect()))
+            })
+            .collect();
+        let fixups = window_fixups(&windows, &wanted, &stale, &added);
+        for (window_id, tab_id) in &fixups.remove {
+            if let Some(mut window) = mux.get_window_mut(*window_id) {
+                window.remove_by_id(*tab_id);
+            }
+        }
+        for tab_id in &stale {
+            if let Some(tab) = mux.get_tab(*tab_id) {
+                // Its panes are not dead: they may be in another tab now.
+                // Dropping the tree first keeps remove_tab from killing them;
+                // the ones that did die get PaneRemoved from the server.
+                tab.take_tree();
+                mux.remove_tab(*tab_id);
+            }
+        }
+        for (window_id, order) in &fixups.order {
+            if let Some(mut window) = mux.get_window_mut(*window_id) {
+                window.set_tab_order(order);
+            }
+        }
+        if !fixups.remove.is_empty() || !stale.is_empty() {
+            mux.prune_dead_windows();
         }
 
         // "Sweep" away our mapping for ids that are no longer present in the
@@ -824,6 +892,65 @@ impl ClientDomain {
     }
 }
 
+/// What a resync still has to change in the local windows once every remote
+/// tab has a local tab in the window the server has it in.
+#[derive(Debug, PartialEq, Default)]
+struct WindowFixups {
+    /// (window, tab): the tab is in this local window, but the server has it
+    /// in another one, or no longer has it at all.
+    remove: Vec<(WindowId, TabId)>,
+    /// Windows whose tabs changed, with this domain's tabs in the order the
+    /// server has them.
+    order: Vec<(WindowId, Vec<TabId>)>,
+}
+
+/// `windows` are the local windows and their tabs as they are now; `wanted`
+/// are this domain's local tabs, each with the local window the server has
+/// it in, in the server's order; `stale` are this domain's local tabs the
+/// server no longer has; `added` are the windows this resync added tabs to.
+fn window_fixups(
+    windows: &[(WindowId, Vec<TabId>)],
+    wanted: &[(WindowId, TabId)],
+    stale: &[TabId],
+    added: &HashSet<WindowId>,
+) -> WindowFixups {
+    let wanted_window: HashMap<TabId, WindowId> = wanted
+        .iter()
+        .map(|(window_id, tab_id)| (*tab_id, *window_id))
+        .collect();
+    let mut fixups = WindowFixups::default();
+    let mut changed: Vec<WindowId> = vec![];
+    for (window_id, tabs) in windows {
+        for tab_id in tabs {
+            let misplaced = match wanted_window.get(tab_id) {
+                Some(wanted) => wanted != window_id,
+                None => stale.contains(tab_id),
+            };
+            if misplaced {
+                fixups.remove.push((*window_id, *tab_id));
+                if !changed.contains(window_id) {
+                    changed.push(*window_id);
+                }
+            }
+        }
+        if added.contains(window_id) && !changed.contains(window_id) {
+            changed.push(*window_id);
+        }
+    }
+    changed.sort_unstable();
+    for window_id in changed {
+        let order: Vec<TabId> = wanted
+            .iter()
+            .filter(|(wanted, _)| *wanted == window_id)
+            .map(|(_, tab_id)| *tab_id)
+            .collect();
+        if !order.is_empty() {
+            fixups.order.push((window_id, order));
+        }
+    }
+    fixups
+}
+
 /// The pane this GUI last asked the server to focus (`cached`), checked
 /// against the panes the server has active after a resync. `advise_focus`
 /// skips asking for the cached pane again; if the server has since made
@@ -835,6 +962,20 @@ fn focus_cache_after_resync(cached: Option<PaneId>, server_active: &[PaneId]) ->
 }
 
 impl ClientDomain {
+    /// The index among the server's tabs of `local_window_id` that matches
+    /// local index `local_index`: a local window may also hold tabs of other
+    /// domains, which the server does not count.
+    fn remote_index_in_window(&self, local_window_id: WindowId, local_index: usize) -> usize {
+        match Mux::get().get_window(local_window_id) {
+            Some(window) => window
+                .iter()
+                .take(local_index)
+                .filter(|tab| self.local_to_remote_tab_id(tab.tab_id()).is_some())
+                .count(),
+            None => local_index,
+        }
+    }
+
     /// The server only knows its own pane ids, so a local pane can be named
     /// in a request only if it mirrors one of this domain's remote panes.
     fn remote_pane_id_of(&self, local_pane_id: PaneId) -> anyhow::Result<PaneId> {
@@ -887,6 +1028,7 @@ impl Domain for ClientDomain {
         pane_id: PaneId,
         window_id: Option<WindowId>,
         workspace_for_new_window: Option<String>,
+        index: Option<usize>,
     ) -> anyhow::Result<Option<(Arc<Tab>, WindowId)>> {
         let inner = self
             .inner()
@@ -901,6 +1043,12 @@ impl Domain for ClientDomain {
 
         let remote_window_id =
             window_id.and_then(|local_window| self.local_to_remote_window_id(local_window));
+        let remote_index = match (window_id, index) {
+            (Some(local_window), Some(index)) => {
+                Some(self.remote_index_in_window(local_window, index))
+            }
+            _ => index,
+        };
 
         let result = inner
             .client
@@ -908,8 +1056,15 @@ impl Domain for ClientDomain {
                 pane_id: pane.remote_pane_id,
                 window_id: remote_window_id,
                 workspace_for_new_window,
+                index: remote_index,
             })
             .await?;
+
+        // A local window that holds no tab of this server has no server
+        // window yet: the server made one, which is to show up in it.
+        if let (Some(local_window), None) = (window_id, remote_window_id) {
+            inner.record_remote_to_local_window_mapping(result.window_id, local_window);
+        }
 
         self.resync().await?;
 
@@ -1015,12 +1170,17 @@ impl Domain for ClientDomain {
             .downcast_ref::<ClientPane>()
             .ok_or_else(|| anyhow!("pane_id {} is not a ClientPane", pane_id))?;
 
+        // The server knows its own pane ids only.
         let (command, command_dir, move_pane_id) = match source {
             SplitSource::Spawn {
                 command,
                 command_dir,
             } => (command, command_dir, None),
-            SplitSource::MovePane(move_pane_id) => (None, None, Some(move_pane_id)),
+            SplitSource::MovePane(move_pane_id) => (
+                None,
+                None,
+                Some((move_pane_id, self.remote_pane_id_of(move_pane_id)?)),
+            ),
         };
 
         let result = inner
@@ -1031,9 +1191,19 @@ impl Domain for ClientDomain {
                 split_request,
                 command,
                 command_dir,
-                move_pane_id,
+                move_pane_id: move_pane_id.map(|(_local, remote)| remote),
             })
             .await?;
+
+        if let Some((local_pane_id, _remote)) = move_pane_id {
+            // No new pane: the server moved one this side already mirrors.
+            // The resync puts it where the server has it, and takes it out
+            // of the tab it left.
+            self.resync().await?;
+            return mux
+                .get_pane(local_pane_id)
+                .ok_or_else(|| anyhow!("pane_id {} is invalid", local_pane_id));
+        }
 
         // The server made the new pane active without telling this GUI, so the
         // pane it last asked for is no longer the server's choice; asking for
@@ -1093,6 +1263,73 @@ impl Domain for ClientDomain {
         Mux::get()
             .get_pane(local_pane_id)
             .ok_or_else(|| anyhow!("local pane {} is invalid", local_pane_id))
+    }
+
+    /// The server moves the tab; the resync then brings the local mirror in
+    /// line, which `process_pane_list` does for moved and vanished tabs.
+    async fn move_tab(&self, tab_id: TabId, dest: TabDest) -> anyhow::Result<Option<WindowId>> {
+        let inner = self
+            .inner()
+            .ok_or_else(|| anyhow!("domain is not attached"))?;
+        let remote_tab_id = self
+            .local_to_remote_tab_id(tab_id)
+            .ok_or_else(|| anyhow!("tab {} has no tab on the server", tab_id))?;
+
+        let mut local_target_window = None;
+        let remote_dest = match dest {
+            TabDest::Window {
+                window_id,
+                index,
+                workspace,
+            } => {
+                local_target_window = window_id;
+                TabDest::Window {
+                    window_id: window_id
+                        .and_then(|local_window| self.local_to_remote_window_id(local_window)),
+                    index: match window_id {
+                        Some(local_window) => self.remote_index_in_window(local_window, index),
+                        None => index,
+                    },
+                    workspace,
+                }
+            }
+            TabDest::Split { pane_id, request } => TabDest::Split {
+                pane_id: self.remote_pane_id_of(pane_id)?,
+                request,
+            },
+            TabDest::Stack { pane_id, index } => TabDest::Stack {
+                pane_id: self.remote_pane_id_of(pane_id)?,
+                index,
+            },
+        };
+
+        let result = inner
+            .client
+            .move_tab(MoveTab {
+                tab_id: remote_tab_id,
+                dest: remote_dest,
+            })
+            .await?;
+
+        // As in move_pane_to_new_tab: a local window without a server
+        // window gets the one the server made.
+        if let Some(local_window) = local_target_window {
+            if self.local_to_remote_window_id(local_window).is_none() {
+                inner.record_remote_to_local_window_mapping(result.window_id, local_window);
+            }
+        }
+
+        self.resync().await?;
+
+        let local_window = self
+            .remote_to_local_window_id(result.window_id)
+            .ok_or_else(|| {
+                anyhow!(
+                    "remote window {} didn't resolve after resync",
+                    result.window_id
+                )
+            })?;
+        Ok(Some(local_window))
     }
 
     /// Must not fall back to the default, which would reorder only the local
@@ -1202,6 +1439,54 @@ impl Domain for ClientDomain {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    fn set(ids: &[WindowId]) -> HashSet<WindowId> {
+        ids.iter().copied().collect()
+    }
+
+    #[test]
+    fn a_tab_the_server_moved_leaves_its_old_window() {
+        // Local window 1 has tabs 10 and 11, window 2 has 20; the server has
+        // since moved tab 11 into window 2, after 20. The resync already
+        // pushed 11 into window 2, so it is in both.
+        let windows = vec![(1, vec![10, 11]), (2, vec![20, 11])];
+        let wanted = vec![(1, 10), (2, 20), (2, 11)];
+        let fixups = window_fixups(&windows, &wanted, &[], &set(&[2]));
+        assert_eq!(fixups.remove, vec![(1, 11)]);
+        assert_eq!(fixups.order, vec![(1, vec![10]), (2, vec![20, 11])]);
+    }
+
+    #[test]
+    fn the_server_order_wins_only_where_tabs_came_or_went() {
+        // Tab 12 went into window 1 at index 1. Window 3 merely shows its
+        // tabs in another order than the server: that is a local reorder
+        // the server has not heard of yet, and must not be undone.
+        let windows = vec![(1, vec![10, 11, 12]), (3, vec![31, 30])];
+        let wanted = vec![(1, 10), (1, 12), (1, 11), (3, 30), (3, 31)];
+        let fixups = window_fixups(&windows, &wanted, &[], &set(&[1]));
+        assert_eq!(fixups.remove, vec![]);
+        assert_eq!(fixups.order, vec![(1, vec![10, 12, 11])]);
+    }
+
+    #[test]
+    fn a_tab_the_server_no_longer_has_goes() {
+        // Tab 11 was merged into tab 10 on the server.
+        let windows = vec![(1, vec![10, 11])];
+        let wanted = vec![(1, 10)];
+        let fixups = window_fixups(&windows, &wanted, &[11], &set(&[]));
+        assert_eq!(fixups.remove, vec![(1, 11)]);
+        assert_eq!(fixups.order, vec![(1, vec![10])]);
+    }
+
+    #[test]
+    fn tabs_of_other_domains_are_left_alone() {
+        // 90 is a tab of another domain in the same local window.
+        let windows = vec![(1, vec![90, 10, 11]), (2, vec![20])];
+        let wanted = vec![(1, 10), (2, 20), (2, 11)];
+        let fixups = window_fixups(&windows, &wanted, &[], &set(&[2]));
+        assert_eq!(fixups.remove, vec![(1, 11)]);
+        assert!(fixups.order.iter().all(|(_, order)| !order.contains(&90)));
+    }
 
     #[test]
     fn focus_cache_is_dropped_when_the_server_moved_on() {

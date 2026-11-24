@@ -2,7 +2,7 @@ use crate::client::{ClientId, ClientInfo};
 use crate::pane::{CachePolicy, Pane, PaneId};
 use crate::pane_stack::pane_cell_size;
 use crate::ssh_agent::AgentProxy;
-use crate::tab::{member_size, SplitRequest, Tab, TabId};
+use crate::tab::{member_size, SplitRequest, Tab, TabDest, TabId};
 use crate::window::{Window, WindowId};
 use anyhow::{anyhow, Context, Error};
 use config::keyassignment::SpawnTabDomain;
@@ -40,6 +40,8 @@ pub mod client;
 pub mod connui;
 pub mod domain;
 pub mod localpane;
+#[cfg(test)]
+mod move_test;
 pub mod pane;
 pub mod pane_stack;
 pub mod renderable;
@@ -1127,12 +1129,29 @@ impl Mux {
     }
 
     pub fn add_tab_to_window(&self, tab: &Arc<Tab>, window_id: WindowId) -> anyhow::Result<()> {
+        self.add_tab_to_window_at(tab, window_id, None)
+    }
+
+    /// Like `add_tab_to_window`, but at `index` (clamped to the end) when
+    /// given.
+    pub fn add_tab_to_window_at(
+        &self,
+        tab: &Arc<Tab>,
+        window_id: WindowId,
+        index: Option<usize>,
+    ) -> anyhow::Result<()> {
         let tab_id = tab.tab_id();
         {
             let mut window = self
                 .get_window_mut(window_id)
                 .ok_or_else(|| anyhow!("add_tab_to_window: no such window_id {}", window_id))?;
-            window.push(tab);
+            match index {
+                Some(index) => {
+                    let index = index.min(window.len());
+                    window.insert(index, tab);
+                }
+                None => window.push(tab),
+            }
         }
         self.recompute_pane_count();
         self.notify(MuxNotification::TabAddedToWindow { tab_id, window_id });
@@ -1327,9 +1346,16 @@ impl Mux {
         source: SplitSource,
         domain: config::keyassignment::SpawnTabDomain,
     ) -> anyhow::Result<(Arc<dyn Pane>, TerminalSize)> {
-        let (_pane_domain_id, window_id, tab_id) = self
+        let (pane_domain_id, window_id, tab_id) = self
             .resolve_pane_id(pane_id)
             .ok_or_else(|| anyhow!("pane_id {} invalid", pane_id))?;
+
+        if let SplitSource::MovePane(src_pane_id) = &source {
+            let (src_domain_id, _, _) = self
+                .resolve_pane_id(*src_pane_id)
+                .ok_or_else(|| anyhow!("pane_id {} invalid", src_pane_id))?;
+            same_domain_or_err((*src_pane_id, src_domain_id), (pane_id, pane_domain_id))?;
+        }
 
         let domain = self
             .resolve_spawn_tab_domain(Some(pane_id), &domain)
@@ -1424,7 +1450,7 @@ impl Mux {
     }
 
     /// Moves `pane_id` into the stack that holds `target_pane_id`, which
-    /// must be in the same tab.
+    /// may be in another tab, even another window, of the same domain.
     pub async fn move_pane_to_stack(
         &self,
         pane_id: PaneId,
@@ -1434,10 +1460,10 @@ impl Mux {
         let (domain_id, _, tab_id) = self
             .resolve_pane_id(pane_id)
             .ok_or_else(|| anyhow!("pane_id {} invalid", pane_id))?;
-        let (_, _, target_tab_id) = self
+        let (target_domain_id, _, _) = self
             .resolve_pane_id(target_pane_id)
             .ok_or_else(|| anyhow!("pane_id {} invalid", target_pane_id))?;
-        let tab_id = same_tab_or_err((pane_id, tab_id), (target_pane_id, target_tab_id))?;
+        same_domain_or_err((pane_id, domain_id), (target_pane_id, target_domain_id))?;
 
         let domain = self
             .get_domain(domain_id)
@@ -1447,11 +1473,249 @@ impl Mux {
             .await
     }
 
+    /// Moves `pane_id` out of tab `tab_id` into the stack holding
+    /// `target_pane_id` in another tab, which becomes the active tab of its
+    /// window. The pane joins its new tab before it leaves the old one, so
+    /// that a refusal changes nothing; a tab left without panes goes away.
+    pub(crate) fn move_pane_to_stack_in_other_tab(
+        &self,
+        tab_id: TabId,
+        pane_id: PaneId,
+        target_pane_id: PaneId,
+        index: usize,
+    ) -> anyhow::Result<()> {
+        let src_tab = self
+            .get_tab(tab_id)
+            .ok_or_else(|| anyhow!("tab {} not found", tab_id))?;
+        let pane = src_tab
+            .iter_all_panes()
+            .into_iter()
+            .find(|pane| pane.pane_id() == pane_id)
+            .ok_or_else(|| anyhow!("pane {} is not in tab {}", pane_id, tab_id))?;
+        let (_, target_window_id, target_tab_id) = self
+            .resolve_pane_id(target_pane_id)
+            .ok_or_else(|| anyhow!("pane_id {} invalid", target_pane_id))?;
+        if target_tab_id == tab_id {
+            anyhow::bail!(
+                "pane {} and pane {} are in the same tab",
+                pane_id,
+                target_pane_id
+            );
+        }
+        let target_tab = self
+            .get_tab(target_tab_id)
+            .ok_or_else(|| anyhow!("tab {} not found", target_tab_id))?;
+
+        target_tab.add_panes_to_stack(target_pane_id, Some(index), vec![pane], pane_id)?;
+        src_tab.remove_pane(pane_id);
+        if src_tab.is_dead() {
+            self.remove_tab(tab_id);
+        }
+        self.activate_tab_in_window(target_window_id, target_tab_id);
+        Ok(())
+    }
+
+    fn activate_tab_in_window(&self, window_id: WindowId, tab_id: TabId) {
+        if let Some(mut window) = self.get_window_mut(window_id) {
+            if let Some(idx) = window.idx_by_id(tab_id) {
+                window.save_and_then_set_active(idx);
+            }
+        }
+    }
+
+    /// Moves a whole tab: into another window, or a new one, beside a pane
+    /// of another tab, or into a stack of another tab (see `TabDest`).
+    /// Returns the window it ends up in. A refusal changes nothing.
+    pub async fn move_tab(&self, tab_id: TabId, dest: TabDest) -> anyhow::Result<WindowId> {
+        let tab = self
+            .get_tab(tab_id)
+            .ok_or_else(|| anyhow!("tab {} not found", tab_id))?;
+        let domain_id = sole_domain_of(&tab)?;
+        let domain = self
+            .get_domain(domain_id)
+            .ok_or_else(|| anyhow!("domain {} of tab {} not found", domain_id, tab_id))?;
+        if domain.downcast_ref::<crate::tmux::TmuxDomain>().is_some() {
+            anyhow::bail!(
+                "tab {} belongs to tmux, which keeps its own windows and layout",
+                tab_id
+            );
+        }
+        match &dest {
+            TabDest::Split { pane_id, .. } | TabDest::Stack { pane_id, .. } => {
+                if tab.contains_pane(*pane_id) {
+                    anyhow::bail!("pane {} is in tab {} itself", pane_id, tab_id);
+                }
+                let (target_domain_id, _, _) = self
+                    .resolve_pane_id(*pane_id)
+                    .ok_or_else(|| anyhow!("pane_id {} invalid", pane_id))?;
+                if target_domain_id != domain_id {
+                    anyhow::bail!(
+                        "pane {} is in domain {}, but tab {} is in domain {}",
+                        pane_id,
+                        target_domain_id,
+                        tab_id,
+                        domain_id
+                    );
+                }
+            }
+            TabDest::Window {
+                window_id: Some(window_id),
+                ..
+            } => {
+                if self.get_window(*window_id).is_none() {
+                    anyhow::bail!("window {} not found", window_id);
+                }
+            }
+            TabDest::Window {
+                window_id: None, ..
+            } => {}
+        }
+
+        if let Some(window_id) = domain.move_tab(tab_id, dest.clone()).await? {
+            return Ok(window_id);
+        }
+        self.move_tab_here(&tab, dest)
+    }
+
+    /// `move_tab` done on this mux's own tabs and windows.
+    fn move_tab_here(&self, tab: &Arc<Tab>, dest: TabDest) -> anyhow::Result<WindowId> {
+        let tab_id = tab.tab_id();
+        let src_window_id = self
+            .window_containing_tab(tab_id)
+            .ok_or_else(|| anyhow!("tab {} is in no window", tab_id))?;
+        match dest {
+            TabDest::Window {
+                window_id: Some(window_id),
+                index,
+                ..
+            } if window_id == src_window_id => {
+                let mut window = self
+                    .get_window_mut(window_id)
+                    .ok_or_else(|| anyhow!("window {} not found", window_id))?;
+                let from = window
+                    .idx_by_id(tab_id)
+                    .ok_or_else(|| anyhow!("tab {} vanished from window {}", tab_id, window_id))?;
+                let to = if index > from { index - 1 } else { index };
+                let to = to.min(window.len().saturating_sub(1));
+                window.move_tab(from, to);
+                window.save_and_then_set_active(to);
+                Ok(window_id)
+            }
+            TabDest::Window {
+                window_id,
+                index,
+                workspace,
+            } => {
+                let window_builder;
+                let window_id = match window_id {
+                    Some(window_id) => window_id,
+                    None => {
+                        window_builder = self.new_empty_window(workspace, None);
+                        *window_builder
+                    }
+                };
+                // Every tab of a window has the size of the window.
+                let size = self
+                    .get_window(window_id)
+                    .and_then(|window| window.get_active().map(|active| active.get_size()));
+                if let Some(mut src_window) = self.get_window_mut(src_window_id) {
+                    src_window.remove_by_id(tab_id);
+                }
+                if let Some(size) = size {
+                    if size != tab.get_size() {
+                        tab.resize(size);
+                    }
+                }
+                {
+                    let mut window = self
+                        .get_window_mut(window_id)
+                        .ok_or_else(|| anyhow!("window {} not found", window_id))?;
+                    let index = index.min(window.len());
+                    window.insert(index, tab);
+                    window.save_and_then_set_active(index);
+                }
+                self.recompute_pane_count();
+                self.notify(MuxNotification::TabAddedToWindow { tab_id, window_id });
+                self.prune_dead_windows();
+                Ok(window_id)
+            }
+            TabDest::Split { pane_id, request } => {
+                let (target_tab, target_window_id) = self.tab_and_window_of(pane_id)?;
+                let tree = tab
+                    .take_tree()
+                    .ok_or_else(|| anyhow!("tab {} has no panes", tab_id))?;
+                if let Err((err, tree)) = target_tab.graft(pane_id, request, tree) {
+                    tab.restore_tree(tree);
+                    return Err(err);
+                }
+                self.finish_merging_tab(tab_id, target_window_id, target_tab.tab_id());
+                Ok(target_window_id)
+            }
+            TabDest::Stack { pane_id, index } => {
+                let (target_tab, target_window_id) = self.tab_and_window_of(pane_id)?;
+                let tree = tab
+                    .take_tree()
+                    .ok_or_else(|| anyhow!("tab {} has no panes", tab_id))?;
+                let show = match tree.active_pane() {
+                    Some(pane) => pane.pane_id(),
+                    None => {
+                        tab.restore_tree(tree);
+                        anyhow::bail!("tab {} has no active pane", tab_id);
+                    }
+                };
+                if let Err(err) =
+                    target_tab.add_panes_to_stack(pane_id, Some(index), tree.panes(), show)
+                {
+                    tab.restore_tree(tree);
+                    // Some of them may already have been sized for the
+                    // stack they did not join.
+                    tab.resize(tab.get_size());
+                    return Err(err);
+                }
+                self.finish_merging_tab(tab_id, target_window_id, target_tab.tab_id());
+                Ok(target_window_id)
+            }
+        }
+    }
+
+    /// The tab that holds `pane_id`: `hint` if it still does, else whichever
+    /// does now. A client names the tab it last saw a pane in, which is
+    /// stale once the pane has moved, for instance after another client
+    /// dragged it elsewhere.
+    pub fn tab_holding_pane(&self, pane_id: PaneId, hint: TabId) -> Option<Arc<Tab>> {
+        if let Some(tab) = self.get_tab(hint) {
+            if tab.contains_pane(pane_id) {
+                return Some(tab);
+            }
+        }
+        let (_, _, tab_id) = self.resolve_pane_id(pane_id)?;
+        self.get_tab(tab_id)
+    }
+
+    fn tab_and_window_of(&self, pane_id: PaneId) -> anyhow::Result<(Arc<Tab>, WindowId)> {
+        let (_, window_id, tab_id) = self
+            .resolve_pane_id(pane_id)
+            .ok_or_else(|| anyhow!("pane_id {} invalid", pane_id))?;
+        let tab = self
+            .get_tab(tab_id)
+            .ok_or_else(|| anyhow!("tab {} not found", tab_id))?;
+        Ok((tab, window_id))
+    }
+
+    /// After every pane of tab `tab_id` went into `target_tab_id`: drops the
+    /// emptied tab, which kills nothing as it holds no panes, and shows the
+    /// target.
+    fn finish_merging_tab(&self, tab_id: TabId, target_window_id: WindowId, target_tab_id: TabId) {
+        self.remove_tab(tab_id);
+        self.activate_tab_in_window(target_window_id, target_tab_id);
+    }
+
     pub async fn move_pane_to_new_tab(
         &self,
         pane_id: PaneId,
         window_id: Option<WindowId>,
         workspace_for_new_window: Option<String>,
+        index: Option<usize>,
     ) -> anyhow::Result<(Arc<Tab>, WindowId)> {
         let (domain_id, _src_window, src_tab) = self
             .resolve_pane_id(pane_id)
@@ -1462,7 +1726,7 @@ impl Mux {
             .ok_or_else(|| anyhow::anyhow!("domain {domain_id} of pane {pane_id} not found"))?;
 
         if let Some((tab, window_id)) = domain
-            .move_pane_to_new_tab(pane_id, window_id, workspace_for_new_window.clone())
+            .move_pane_to_new_tab(pane_id, window_id, workspace_for_new_window.clone(), index)
             .await?
         {
             return Ok((tab, window_id));
@@ -1501,7 +1765,7 @@ impl Mux {
         pane.resize(member_size(&size, header_rows))?;
         tab.assign_pane(&pane);
         self.add_tab_and_active_pane(&tab)?;
-        self.add_tab_to_window(&tab, window_id)?;
+        self.add_tab_to_window_at(&tab, window_id, index)?;
 
         if src_tab.is_dead() {
             self.remove_tab(src_tab.tab_id());
@@ -1681,12 +1945,35 @@ impl wezterm_term::DownloadHandler for MuxDownloader {
     }
 }
 
-/// Both panes of a stack move must live in one tab; returns that tab.
-fn same_tab_or_err(a: (PaneId, TabId), b: (PaneId, TabId)) -> anyhow::Result<TabId> {
+/// Both panes of a move must belong to one domain: a pane cannot leave the
+/// domain that runs it.
+fn same_domain_or_err(a: (PaneId, DomainId), b: (PaneId, DomainId)) -> anyhow::Result<()> {
     if a.1 != b.1 {
-        anyhow::bail!("pane {} and pane {} are in different tabs", a.0, b.0);
+        anyhow::bail!(
+            "pane {} is in domain {} and pane {} in domain {}",
+            a.0,
+            a.1,
+            b.0,
+            b.1
+        );
     }
-    Ok(a.1)
+    Ok(())
+}
+
+/// The one domain all panes of `tab` belong to.
+fn sole_domain_of(tab: &Tab) -> anyhow::Result<DomainId> {
+    let mut domains: Vec<DomainId> = tab
+        .iter_all_panes()
+        .iter()
+        .map(|pane| pane.domain_id())
+        .collect();
+    domains.sort_unstable();
+    domains.dedup();
+    match domains.as_slice() {
+        [domain] => Ok(*domain),
+        [] => anyhow::bail!("tab {} has no panes", tab.tab_id()),
+        _ => anyhow::bail!("tab {} holds panes of several domains", tab.tab_id()),
+    }
 }
 
 #[cfg(test)]
@@ -1762,15 +2049,15 @@ mod feishu_test {
 }
 
 #[cfg(test)]
-mod same_tab_test {
+mod same_domain_test {
     use super::*;
 
     #[test]
-    fn same_tab_or_err_rejects_cross_tab() {
-        assert_eq!(same_tab_or_err((1, 7), (2, 7)).unwrap(), 7);
-        let err = same_tab_or_err((1, 7), (2, 8)).unwrap_err();
+    fn same_domain_or_err_rejects_cross_domain() {
+        assert!(same_domain_or_err((1, 7), (2, 7)).is_ok());
+        let err = same_domain_or_err((1, 7), (2, 8)).unwrap_err();
         assert!(err
             .to_string()
-            .contains("pane 1 and pane 2 are in different tabs"));
+            .contains("pane 1 is in domain 7 and pane 2 in domain 8"));
     }
 }

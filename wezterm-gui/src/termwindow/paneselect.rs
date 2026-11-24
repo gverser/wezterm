@@ -188,8 +188,15 @@ impl PaneSelector {
                 PaneSelectMode::MoveToNewWindow => {
                     if let Some(pos) = panes.iter().find(|p| p.index == pane_index) {
                         let pane_id = pos.pane.pane_id();
+                        // Name this GUI's workspace: left to itself, a mux
+                        // server would open the window in its own default
+                        // one, which this GUI may not be showing.
+                        let workspace = mux.active_workspace();
                         promise::spawn::spawn(async move {
-                            if let Err(err) = mux.move_pane_to_new_tab(pane_id, None, None).await {
+                            if let Err(err) = mux
+                                .move_pane_to_new_tab(pane_id, None, Some(workspace), None)
+                                .await
+                            {
                                 log::error!("failed to move_pane_to_new_tab: {err:#}");
                             }
                         })
@@ -202,7 +209,7 @@ impl PaneSelector {
                         let window_id = term_window.mux_window_id;
                         promise::spawn::spawn(async move {
                             if let Err(err) = mux
-                                .move_pane_to_new_tab(pane_id, Some(window_id), None)
+                                .move_pane_to_new_tab(pane_id, Some(window_id), None, None)
                                 .await
                             {
                                 log::error!("failed to move_pane_to_new_tab: {err:#}");

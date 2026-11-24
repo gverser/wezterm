@@ -8,7 +8,7 @@
 use crate::localpane::LocalPane;
 use crate::pane::{alloc_pane_id, Pane, PaneId};
 use crate::pane_stack::pane_cell_size;
-use crate::tab::{configured_header_rows, member_size, SplitRequest, Tab, TabId};
+use crate::tab::{configured_header_rows, member_size, SplitRequest, Tab, TabDest, TabId};
 use crate::window::WindowId;
 use crate::Mux;
 use anyhow::{bail, Context, Error};
@@ -94,25 +94,35 @@ pub trait Domain: Downcast + Send + Sync {
             None => anyhow::bail!("invalid pane id {}", pane_id),
         };
 
-        let split_size = match tab.compute_split_size(pane_index, split_request) {
-            Some(s) => s,
-            None => anyhow::bail!("invalid pane index {}", pane_index),
-        };
-
-        let pane = match source {
+        match source {
             SplitSource::Spawn {
                 command,
                 command_dir,
             } => {
+                let split_size = match tab.compute_split_size(pane_index, split_request) {
+                    Some(s) => s,
+                    None => anyhow::bail!("invalid pane index {}", pane_index),
+                };
                 // split_size is a slot; spawn at the member size inside it.
-                self.spawn_pane(
-                    member_size(&split_size.second, tab.header_rows()),
-                    command,
-                    command_dir,
-                )
-                .await?
+                let pane = self
+                    .spawn_pane(
+                        member_size(&split_size.second, tab.header_rows()),
+                        command,
+                        command_dir,
+                    )
+                    .await?;
+                // The layout may have changed while spawning.
+                let pane_index = match tab.leaf_index_of(pane_id) {
+                    Some(index) => index,
+                    None => anyhow::bail!("invalid pane id {}", pane_id),
+                };
+                tab.split_and_insert(pane_index, split_request, Arc::clone(&pane))?;
+                Ok(pane)
             }
             SplitSource::MovePane(src_pane_id) => {
+                if src_pane_id == pane_id {
+                    anyhow::bail!("cannot move pane {} beside itself", pane_id);
+                }
                 let (_domain, _window, src_tab) = mux
                     .resolve_pane_id(src_pane_id)
                     .ok_or_else(|| anyhow::anyhow!("pane {} not found", src_pane_id))?;
@@ -120,27 +130,45 @@ pub trait Domain: Downcast + Send + Sync {
                     Some(t) => t,
                     None => anyhow::bail!("Invalid tab id {}", src_tab),
                 };
-
-                let pane = src_tab.remove_pane(src_pane_id).ok_or_else(|| {
-                    anyhow::anyhow!("pane {} not found in its containing tab!?", src_pane_id)
-                })?;
-
-                if src_tab.is_dead() {
-                    mux.remove_tab(src_tab.tab_id());
+                // A refusal must leave the pane where it was, and the target
+                // as it was, zoom included.
+                let was_zoomed = tab.get_zoomed_pane().is_some();
+                let result = if src_tab.tab_id() == tab.tab_id() {
+                    move_pane_beside_within_tab(
+                        &tab,
+                        pane_index,
+                        pane_id,
+                        src_pane_id,
+                        split_request,
+                    )
+                } else {
+                    // Join the new tab first and leave the old one after, so
+                    // that a refusal has nothing to undo.
+                    let pane = src_tab
+                        .iter_all_panes()
+                        .into_iter()
+                        .find(|pane| pane.pane_id() == src_pane_id)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "pane {} not found in its containing tab!?",
+                                src_pane_id
+                            )
+                        })?;
+                    tab.split_and_insert(pane_index, split_request, Arc::clone(&pane))
+                        .map(|_| {
+                            src_tab.remove_pane(src_pane_id);
+                            if src_tab.is_dead() {
+                                mux.remove_tab(src_tab.tab_id());
+                            }
+                            pane
+                        })
+                };
+                if result.is_err() && was_zoomed && tab.get_zoomed_pane().is_none() {
+                    tab.set_zoomed(true);
                 }
-
-                pane
+                result
             }
-        };
-
-        // pane_index may have changed if src_pane was also in the same tab
-        let final_pane_index = match tab.leaf_index_of(pane_id) {
-            Some(index) => index,
-            None => anyhow::bail!("invalid pane id {}", pane_id),
-        };
-
-        tab.split_and_insert(final_pane_index, split_request, Arc::clone(&pane))?;
-        Ok(pane)
+        }
     }
 
     async fn spawn_pane(
@@ -186,8 +214,8 @@ pub trait Domain: Downcast + Send + Sync {
         Ok(pane)
     }
 
-    /// Moves `pane_id` into the stack holding `target_pane_id`, within one
-    /// tab.
+    /// Moves `pane_id`, which is in tab `tab_id`, into the stack holding
+    /// `target_pane_id`, which may be in another tab.
     async fn move_pane_to_stack(
         &self,
         tab_id: TabId,
@@ -195,10 +223,23 @@ pub trait Domain: Downcast + Send + Sync {
         target_pane_id: PaneId,
         index: usize,
     ) -> anyhow::Result<()> {
-        let tab = Mux::get()
+        let mux = Mux::get();
+        let tab = mux
             .get_tab(tab_id)
             .ok_or_else(|| anyhow::anyhow!("Invalid tab id {}", tab_id))?;
-        tab.move_pane_to_stack(pane_id, target_pane_id, index)
+        if tab.contains_pane(target_pane_id) {
+            tab.move_pane_to_stack(pane_id, target_pane_id, index)
+        } else {
+            mux.move_pane_to_stack_in_other_tab(tab_id, pane_id, target_pane_id, index)
+        }
+    }
+
+    /// The mux calls this on the domain of a tab that is being moved (see
+    /// `Mux::move_tab`), to let the domain do the move, returning the
+    /// window the tab ends up in. If this returns Ok(None), the mux moves
+    /// it itself by changing its local tabs and windows.
+    async fn move_tab(&self, _tab_id: TabId, _dest: TabDest) -> anyhow::Result<Option<WindowId>> {
+        Ok(None)
     }
 
     /// The mux will call this method on the domain of the pane that
@@ -210,6 +251,7 @@ pub trait Domain: Downcast + Send + Sync {
         _pane_id: PaneId,
         _window_id: Option<WindowId>,
         _workspace_for_new_window: Option<String>,
+        _index: Option<usize>,
     ) -> anyhow::Result<Option<(Arc<Tab>, WindowId)>> {
         Ok(None)
     }
@@ -251,6 +293,29 @@ pub trait Domain: Downcast + Send + Sync {
     fn state(&self) -> DomainState;
 }
 impl_downcast!(Domain);
+
+/// Moves `src_pane_id` beside leaf `pane_index` (holding `pane_id`) of the
+/// same tab. The split is checked first: taking the pane out only ever
+/// gives the target more room, so if it fits now it fits then, and a
+/// refusal leaves the pane where it was.
+fn move_pane_beside_within_tab(
+    tab: &Arc<Tab>,
+    pane_index: usize,
+    pane_id: PaneId,
+    src_pane_id: PaneId,
+    split_request: SplitRequest,
+) -> anyhow::Result<Arc<dyn Pane>> {
+    tab.check_split(pane_index, split_request)?;
+    let pane = tab
+        .remove_pane(src_pane_id)
+        .ok_or_else(|| anyhow::anyhow!("pane {} not found in its containing tab!?", src_pane_id))?;
+    // Taking the pane out may have renumbered the leaves.
+    let pane_index = tab
+        .leaf_index_of(pane_id)
+        .ok_or_else(|| anyhow::anyhow!("invalid pane id {}", pane_id))?;
+    tab.split_and_insert(pane_index, split_request, Arc::clone(&pane))?;
+    Ok(pane)
+}
 
 pub struct LocalDomain {
     pty_system: Mutex<Box<dyn PtySystem + Send>>,
