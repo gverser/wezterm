@@ -3982,7 +3982,7 @@ mod test {
         // With header_rows = 0 every pane must see exactly the resize calls
         // the upstream algorithm makes (tmux panes turn each one into a
         // command). Expected counts, derived by reading upstream tab.rs at
-        // 80de2bac5 for panes p1 (left) and p2 (right, active):
+        // d962d4eb2 for panes p1 (left) and p2 (right, active):
         //  - assign_pane: upstream assigns the root without resizing: p1 0.
         //  - split_and_insert: pane1.resize(first), pane2.resize(second):
         //    p1 1, p2 1.
@@ -4045,7 +4045,7 @@ mod test {
     #[test]
     fn nested_drag_is_unchanged_without_header_rows() {
         // h = 0 must keep upstream's (overflowing) result, derived from mux/src/tab.rs at
-        // 80de2bac5: slots 11 / (5 / 6); the root's first becomes min(11+100, 24-2) = 22 and
+        // d962d4eb2: slots 11 / (5 / 6); the root's first becomes min(11+100, 24-2) = 22 and
         // its second 1; apply_pane_size keeps the inner first at 5 and saturates the inner
         // second to 0. So heights 22 / 5 / 0 at tops 0 / 23 / 29.
         let tab = vertical_pair(0);
