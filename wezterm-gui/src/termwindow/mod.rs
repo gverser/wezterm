@@ -79,7 +79,6 @@ pub mod keyevent;
 mod modal;
 mod mouseevent;
 pub mod palette;
-pub mod pane_tab_drag;
 pub mod paneselect;
 mod prevcursor;
 pub mod render;
@@ -88,6 +87,7 @@ mod selection;
 pub mod sidebar;
 pub mod sidebar_files;
 pub mod spawn;
+pub mod tab_drag;
 pub mod text_edit;
 pub mod theme;
 pub mod webgpu;
@@ -562,9 +562,9 @@ pub struct TermWindow {
 
     ui_items: Vec<UIItem>,
     dragging: Option<(UIItem, MouseEvent)>,
-    /// A left press on a pane stack strip tab, until its release; see
-    /// `pane_tab_drag.rs`.
-    pane_tab_drag: Option<pane_tab_drag::PaneTabDrag>,
+    /// A left press on a top tab or a strip tab, until its release; see
+    /// `tab_drag.rs`.
+    tab_drag: Option<tab_drag::TabDrag>,
 
     /// Per-window UI state for the session sidebar. The tree it displays is
     /// process-wide; see `crate::sessions::store::with_store`.
@@ -828,7 +828,7 @@ impl TermWindow {
             // Losing the foreground mid-drag (Alt+Tab) loses the button
             // release with it. Not done on mouse leave: the release still
             // arrives through the capture taken at the press.
-            self.cancel_pane_tab_drag();
+            self.cancel_tab_drag();
             self.current_mouse_buttons.clear();
             self.current_mouse_capture = None;
             self.is_click_to_focus_window = false;
@@ -1127,7 +1127,7 @@ impl TermWindow {
             semantic_zones: HashMap::new(),
             ui_items: vec![],
             dragging: None,
-            pane_tab_drag: None,
+            tab_drag: None,
             sidebar: Default::default(),
             files: Default::default(),
             hidden_output: HiddenOutputTracker::default(),

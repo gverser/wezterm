@@ -525,6 +525,15 @@ impl super::TermWindow {
     }
 
     pub fn raw_key_event_impl(&mut self, key: RawKeyEvent, context: &dyn WindowOps) {
+        // Esc drops a tab being dragged back where it was, and goes no
+        // further: the terminal never sees it.
+        if key.key_is_down && is_escape(&key.key) && self.tab_drag_in_progress() {
+            self.cancel_tab_drag();
+            context.invalidate();
+            key.set_handled();
+            return;
+        }
+
         // The leader key is a kind of modal modifier key.
         // It is allowed to be active for up to the leader timeout duration,
         // after which it auto-deactivates.
@@ -694,6 +703,13 @@ impl super::TermWindow {
     }
 
     pub fn key_event_impl(&mut self, window_key: KeyEvent, context: &dyn WindowOps) {
+        // As in raw_key_event_impl, for a key that did not come raw.
+        if window_key.key_is_down && is_escape(&window_key.key) && self.tab_drag_in_progress() {
+            self.cancel_tab_drag();
+            context.invalidate();
+            return;
+        }
+
         // As above: an empty window can still act on its key assignments.
         let pane = self.get_active_pane_or_overlay();
         let pane = pane.as_ref();
@@ -1067,4 +1083,13 @@ mod test {
         );
         assert!(!held_by_sidebar_field(false, OnlyKeyBindings::No, &left()));
     }
+}
+
+/// Esc, however the window layer reported it.
+fn is_escape(key: &::window::KeyCode) -> bool {
+    matches!(
+        key,
+        ::window::KeyCode::Char('\u{1b}')
+            | ::window::KeyCode::Physical(::window::PhysKeyCode::Escape)
+    )
 }

@@ -55,6 +55,7 @@ mod sftp;
 mod shapecache;
 mod spawn;
 mod stats;
+mod tab_drop;
 mod tabbar;
 mod termwindow;
 mod unicode_names;

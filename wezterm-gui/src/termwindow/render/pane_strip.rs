@@ -183,35 +183,6 @@ impl crate::TermWindow {
             }
         }
 
-        // Against the hit regions just registered, so that the line below is
-        // the drop a release at the resting pointer would perform.
-        self.reresolve_pane_tab_drop();
-
-        // After every strip, so that a line on the edge between two tabs is
-        // drawn over both. The early returns above (no header rows, tab
-        // overlay) are cases where the drop has no target either.
-        let drop = self
-            .pane_tab_drag
-            .filter(|drag| drag.dragging && drag.tab_id == tab_id)
-            .and_then(|drag| drag.target);
-        if let Some(drop) = drop {
-            let thickness = self.render_metrics.underline_height.max(2) as f32;
-            // As for the sidebar's drop marker: the light text colour of the
-            // active tab stands out against the strip background.
-            let color = self.pane_strip_colors().active_tab().fg_color.to_linear();
-            self.filled_rectangle(
-                layers,
-                2,
-                euclid::rect(
-                    drop.line_x - thickness / 2.,
-                    drop.line_top,
-                    thickness,
-                    cell_height,
-                ),
-                color,
-            )?;
-        }
-
         Ok(())
     }
 

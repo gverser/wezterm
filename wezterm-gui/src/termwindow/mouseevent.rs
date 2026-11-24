@@ -1,5 +1,5 @@
 use crate::spawn::SpawnWhere;
-use crate::tabbar::{tab_drop_index, TabBarItem};
+use crate::tabbar::TabBarItem;
 use crate::termwindow::{
     tab_member, GuiWin, MouseCapture, PositionedSplit, ScrollHit, TermWindowNotif, UIItem,
     UIItemType, TMB,
@@ -185,8 +185,9 @@ impl super::TermWindow {
                             UIItemType::SidebarNode(id) => {
                                 self.finish_sidebar_node_press(id, context)
                             }
-                            UIItemType::PaneTab { .. } => {
-                                self.finish_pane_tab_drag(&event, context)
+                            UIItemType::PaneTab { .. }
+                            | UIItemType::TabBar(TabBarItem::Tab { .. }) => {
+                                self.finish_tab_drag(&event, context)
                             }
                             _ => {}
                         }
@@ -201,9 +202,9 @@ impl super::TermWindow {
                 // must not swallow the release of this new press.
                 self.swallowed_press = None;
 
-                // A strip tab drag still pending here lost its release (see
-                // cancel_pane_tab_drag); this press starts something new.
-                if press == &MousePress::Left && self.cancel_pane_tab_drag() {
+                // A tab drag still pending here lost its release (see
+                // cancel_tab_drag); this press starts something new.
+                if press == &MousePress::Left && self.cancel_tab_drag() {
                     context.invalidate();
                 }
 
@@ -468,50 +469,6 @@ impl super::TermWindow {
         self.dragging.replace((item, start_event));
     }
 
-    /// Follow a tab being dragged along the bar, moving it as the pointer goes.
-    ///
-    /// The tab moves during the drag rather than on release, so the bar itself
-    /// shows where it will land. The press that started the drag activated it,
-    /// so this moves the active tab, the same as MoveTab does.
-    fn drag_tab(
-        &mut self,
-        item: UIItem,
-        start_event: MouseEvent,
-        event: MouseEvent,
-        context: &dyn WindowOps,
-    ) {
-        let (active_idx, num_tabs) = match Mux::get().get_window(self.mux_window_id) {
-            Some(window) => (window.get_active_idx(), window.len()),
-            None => return,
-        };
-
-        let mut drawn_active = None;
-        let mut others = vec![];
-        for ui_item in &self.ui_items {
-            if let UIItemType::TabBar(TabBarItem::Tab { tab_idx, active }) = ui_item.item_type {
-                if active {
-                    drawn_active = Some(tab_idx);
-                } else {
-                    others.push((ui_item.x as f32, ui_item.width as f32));
-                }
-            }
-        }
-
-        // Until the bar is redrawn after the last move -- or after the press
-        // that activated this tab -- it still shows the old order, and
-        // measuring against that would take a step the tab has already taken.
-        let drawn_is_current = drawn_active == Some(active_idx) && others.len() + 1 == num_tabs;
-        if drawn_is_current {
-            let target = tab_drop_index(&others, event.coords.x as f32);
-            if target != active_idx {
-                self.move_tab(target).ok();
-                context.invalidate();
-            }
-        }
-
-        self.dragging.replace((item, start_event));
-    }
-
     fn drag_ui_item(
         &mut self,
         item: UIItem,
@@ -534,11 +491,8 @@ impl super::TermWindow {
             UIItemType::SidebarNode(_) => {
                 self.drag_sidebar_node(item, start_event, event, context);
             }
-            UIItemType::TabBar(TabBarItem::Tab { .. }) => {
+            UIItemType::TabBar(TabBarItem::Tab { .. }) | UIItemType::PaneTab { .. } => {
                 self.drag_tab(item, start_event, event, context);
-            }
-            UIItemType::PaneTab { .. } => {
-                self.drag_pane_tab(item, start_event, event, context);
             }
             UIItemType::ModalItem(index) => {
                 if let Some(modal) = self.get_modal() {
@@ -678,8 +632,13 @@ impl super::TermWindow {
                 // Only a press that did something can start a drag. A
                 // swallowed one is the tail of a close or spawn whose
                 // re-layout slid some other tab under the pointer.
-                if press == MousePress::Left && matches!(item, UIItemType::PaneTab { .. }) {
-                    self.start_pane_tab_drag(ui_item, event);
+                if let (MousePress::Left, UIItemType::PaneTab { tab_id, pane_id }) = (press, &item)
+                {
+                    let source = crate::termwindow::tab_drag::DragSource::StripTab {
+                        tab_id: *tab_id,
+                        pane_id: *pane_id,
+                    };
+                    self.start_tab_drag(source, ui_item, event);
                 }
             }
         }
@@ -802,11 +761,18 @@ impl super::TermWindow {
         match event.kind {
             WMEK::Press(MousePress::Left) => match item {
                 TabBarItem::Tab { tab_idx, .. } => {
-                    self.activate_tab(tab_idx as isize).ok();
-                    // Moving with the button still down drags the tab along
-                    // the bar; see drag_tab.
-                    if let Some(ui_item) = self.last_ui_item.clone() {
-                        self.dragging.replace((ui_item, event.clone()));
+                    // Not switched to yet: the release does that, unless the
+                    // press becomes a drag (see tab_drag.rs), which lets a tab
+                    // in the background be dropped beside the one in front.
+                    let tab_id = Mux::get()
+                        .get_window(self.mux_window_id)
+                        .and_then(|window| window.get_by_idx(tab_idx).map(|tab| tab.tab_id()));
+                    if let (Some(tab_id), Some(ui_item)) = (tab_id, self.last_ui_item.clone()) {
+                        self.start_tab_drag(
+                            crate::termwindow::tab_drag::DragSource::TopTab { tab_id },
+                            ui_item,
+                            event.clone(),
+                        );
                     }
                 }
                 TabBarItem::NewTabButton { .. } => {

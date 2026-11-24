@@ -300,6 +300,11 @@ impl crate::TermWindow {
             self.paint_status_bar().context("paint_status_bar")?;
         }
 
+        // After everything a tab can be dropped on has registered its hit
+        // regions, and over it; under the dialogs.
+        self.paint_tab_drag_feedback()
+            .context("paint_tab_drag_feedback")?;
+
         self.paint_modal().context("paint_modal")?;
 
         Ok(())
