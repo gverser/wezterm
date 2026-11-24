@@ -88,6 +88,7 @@ mod selection;
 pub mod sidebar;
 pub mod sidebar_files;
 pub mod spawn;
+pub mod text_edit;
 pub mod theme;
 pub mod webgpu;
 use crate::spawn::SpawnWhere;
@@ -202,6 +203,10 @@ pub enum UIItemType {
     SidebarBackground,
     SidebarNode(crate::sessions::NodeId),
     SidebarSearch,
+    /// The text of a sidebar field -- the search box, a name being edited,
+    /// the file page's path bar -- drawn on top of the field: a press puts
+    /// the cursor where it lands, and dragging selects.
+    SidebarFieldText(crate::termwindow::sidebar::SidebarFocus),
     SidebarResizeHandle,
     SidebarMenuItem(crate::termwindow::sidebar::MenuAction),
     /// A button on the session page's title row; does what the same entry

@@ -539,6 +539,37 @@ impl Element {
 }
 
 impl super::TermWindow {
+    /// How wide `text` is drawn in `font`, in pixels: what `compute_element`
+    /// makes of it with room enough that nothing clips it. None before
+    /// there is anything to draw with.
+    pub(crate) fn text_pixel_width(&self, font: &Rc<LoadedFont>, text: &str) -> Option<f32> {
+        const ROOM: f32 = 100_000.;
+        let metrics = RenderMetrics::with_font_metrics(&font.metrics());
+        let dpi = self.dimensions.dpi as f32;
+        let context = LayoutContext {
+            height: DimensionContext {
+                dpi,
+                pixel_max: ROOM,
+                pixel_cell: metrics.cell_size.height as f32,
+            },
+            width: DimensionContext {
+                dpi,
+                pixel_max: ROOM,
+                pixel_cell: metrics.cell_size.width as f32,
+            },
+            bounds: euclid::rect(0., 0., ROOM, ROOM),
+            metrics: &metrics,
+            gl_state: self.render_state.as_ref()?,
+            zindex: 0,
+        };
+        self.compute_element(
+            &context,
+            &Element::new(font, ElementContent::Text(text.to_string())),
+        )
+        .ok()
+        .map(|e| e.bounds.width())
+    }
+
     pub fn compute_element<'a>(
         &self,
         context: &LayoutContext,

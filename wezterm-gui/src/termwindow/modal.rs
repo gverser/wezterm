@@ -43,10 +43,16 @@ pub trait Modal: Downcast {
         None
     }
 
-    /// A mouse event on an element the modal tagged `UIItemType::ModalItem(index)`.
+    /// A mouse event on `item`, an element the modal tagged
+    /// `UIItemType::ModalItem(index)`.
+    ///
+    /// Return true from a left press to follow the drag it starts: until the
+    /// button comes up, every move is passed here as an event on the same
+    /// item, wherever the pointer has gone.
     fn ui_item_event(
         &self,
         _index: usize,
+        _item: &crate::termwindow::UIItem,
         _event: &::window::MouseEvent,
         _term_window: &mut TermWindow,
     ) -> bool {

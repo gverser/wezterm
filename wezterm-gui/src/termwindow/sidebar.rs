@@ -15,6 +15,7 @@ use crate::sessions::{
 };
 use crate::spawn::SpawnWhere;
 use crate::termwindow::form::FormModal;
+use crate::termwindow::text_edit::{self, Caret, Edit, FieldView};
 use crate::termwindow::{UIItem, UIItemType};
 use ::window::{MouseEvent, MouseEventKind as WMEK, MousePress, WindowOps};
 use config::keyassignment::{KeyAssignment, SpawnCommand, SpawnTabDomain};
@@ -186,6 +187,14 @@ pub struct SidebarState {
     /// Buffer backing an in-place rename.
     pub edit_buffer: String,
 
+    /// The cursor and selection in the field that has `focus`; one at a
+    /// time has it, so they share this.
+    pub caret: Caret,
+
+    /// The left button went down on the focused field's text, and moving it
+    /// selects.
+    pub drag_selects: bool,
+
     /// Uncommitted IME composition text belonging to the focused field.
     ///
     /// While the sidebar owns the keyboard this holds what the terminal would
@@ -220,6 +229,8 @@ impl Default for SidebarState {
             focus: None,
             search: String::new(),
             edit_buffer: String::new(),
+            caret: Caret::default(),
+            drag_selects: false,
             composing: None,
             menu: None,
             pending_open: None,
@@ -331,8 +342,17 @@ impl super::TermWindow {
             self.sidebar.collapsed = false;
             self.apply_chrome_geometry_change();
         }
-        self.sidebar.focus = Some(SidebarFocus::Search);
+        self.focus_sidebar_search_at_end();
         self.invalidate_sidebar();
+    }
+
+    /// Give the search box the keyboard; if it didn't have it, the cursor
+    /// goes after what is in it.
+    fn focus_sidebar_search_at_end(&mut self) {
+        if self.sidebar.focus != Some(SidebarFocus::Search) {
+            self.sidebar.focus = Some(SidebarFocus::Search);
+            self.sidebar.caret = Caret::at_end(&self.sidebar.search);
+        }
     }
 
     /// Re-run the window geometry now that the sidebar's width or the status
@@ -637,15 +657,11 @@ impl super::TermWindow {
     pub(crate) fn release_sidebar_focus(&mut self) {
         self.sidebar.focus = None;
         self.sidebar.composing = None;
+        self.sidebar.caret = Caret::default();
+        self.sidebar.drag_selects = false;
         self.files.path_edit = None;
     }
 
-    /// Insert committed text into whichever sidebar field has focus.
-    ///
-    /// This is the entry point for IME output. Without it, every keystroke
-    /// typed while a CJK input method is active -- including plain ASCII, which
-    /// the IME still composes -- is delivered as `Key::Composed` and goes
-    /// straight to the terminal.
     /// Paste `clipboard` into the focused sidebar field. The fields are one
     /// line, so only the first line is taken.
     pub fn sidebar_paste(&mut self, clipboard: ::window::Clipboard) {
@@ -668,18 +684,167 @@ impl super::TermWindow {
         .detach();
     }
 
+    /// Insert committed text into whichever sidebar field has focus, over
+    /// its selection.
+    ///
+    /// This is the entry point for IME output. Without it, every keystroke
+    /// typed while a CJK input method is active -- including plain ASCII, which
+    /// the IME still composes -- is delivered as `Key::Composed` and goes
+    /// straight to the terminal.
     pub fn sidebar_insert_text(&mut self, text: &str) {
-        match self.sidebar.focus.clone() {
-            Some(SidebarFocus::Search) => {
-                self.sidebar.search.push_str(text);
-                self.sidebar.scroll_offset = 0;
-            }
-            Some(SidebarFocus::Rename(_)) => self.sidebar.edit_buffer.push_str(text),
-            Some(SidebarFocus::FilesPath) => self.files_path_type(text),
-            None => return,
+        if self
+            .sidebar_edit(|caret, field| caret.insert(field, text))
+            .is_none()
+        {
+            return;
         }
         self.sidebar.composing = None;
-        self.invalidate_sidebar();
+        self.sidebar_field_edited();
+    }
+
+    /// The focused field's text and its cursor, to change together. None
+    /// when no field has the keyboard.
+    fn sidebar_edit<R>(&mut self, f: impl FnOnce(&mut Caret, &mut String) -> R) -> Option<R> {
+        let caret = &mut self.sidebar.caret;
+        let text = match self.sidebar.focus {
+            Some(SidebarFocus::Search) => &mut self.sidebar.search,
+            Some(SidebarFocus::Rename(_)) => &mut self.sidebar.edit_buffer,
+            Some(SidebarFocus::FilesPath) => self.files.path_edit.as_mut()?,
+            None => return None,
+        };
+        Some(f(caret, text))
+    }
+
+    /// After the focused field's text changed: a new search starts at the
+    /// top of what it finds.
+    fn sidebar_field_edited(&mut self) {
+        if self.sidebar.focus == Some(SidebarFocus::Search) {
+            self.sidebar.scroll_offset = 0;
+        }
+        self.sidebar_field_changed_view();
+    }
+
+    /// The field `field` as drawn: its cursor and selection only while it
+    /// has the keyboard. The path bar shows the part of a long path its
+    /// cursor is in.
+    pub(crate) fn sidebar_field_view(&self, field: &SidebarFocus) -> FieldView {
+        let focused = self.sidebar.focus.as_ref() == Some(field);
+        let caret = focused.then_some(self.sidebar.caret);
+        let composing = match (focused, &self.sidebar.composing) {
+            (true, Some(composing)) => composing.as_str(),
+            _ => "",
+        };
+        match field {
+            SidebarFocus::Search => FieldView::new(&self.sidebar.search, caret, composing),
+            SidebarFocus::Rename(_) => FieldView::new(&self.sidebar.edit_buffer, caret, composing),
+            SidebarFocus::FilesPath => {
+                let text = self.files.path_edit.as_deref().unwrap_or("");
+                let shown = crate::sftp::model::display_path(text);
+                let mut view = FieldView::new(&shown, caret, composing);
+                let room = self.sidebar_field_room(self.sidebar_panel_bounds().width());
+                view.fit(room, |s| self.files_text_width(s).unwrap_or(0.));
+                view
+            }
+        }
+    }
+
+    /// The char of `field` a pointer at `event` is nearest to; `item` is
+    /// where the field's text is drawn.
+    fn sidebar_field_pos_at(
+        &self,
+        item: &UIItem,
+        field: &SidebarFocus,
+        event: &MouseEvent,
+    ) -> usize {
+        let view = self.sidebar_field_view(field);
+        let font = match self.sidebar_font() {
+            Ok((font, _)) => font,
+            Err(_) => return view.len(),
+        };
+        let x = event.coords.x as f32 - item.x as f32;
+        view.pos_at_x(x, |s| self.text_pixel_width(&font, s).unwrap_or(0.))
+    }
+
+    /// A press on the text of `field`.
+    fn mouse_event_sidebar_field(&mut self, item: UIItem, field: SidebarFocus, event: MouseEvent) {
+        if event.kind != WMEK::Press(MousePress::Left) {
+            return;
+        }
+        let streak = self
+            .last_mouse_click
+            .as_ref()
+            .map(|click| click.streak)
+            .unwrap_or(1);
+        self.sidebar.drag_selects = false;
+        if self.sidebar.focus.as_ref() != Some(&field) {
+            match field {
+                // As in an address bar: the first click selects the whole
+                // path, to be typed over.
+                SidebarFocus::FilesPath => {
+                    self.files_begin_path_edit();
+                    return;
+                }
+                SidebarFocus::Search => {
+                    let pos = self.sidebar_field_pos_at(&item, &field, &event);
+                    self.sidebar.focus = Some(SidebarFocus::Search);
+                    self.sidebar.caret = Caret::at(pos);
+                }
+                // Only drawn while it is being edited.
+                SidebarFocus::Rename(_) => return,
+            }
+        } else if streak >= 2 {
+            self.sidebar_edit(|caret, text| caret.select_all(text));
+        } else {
+            let pos = self.sidebar_field_pos_at(&item, &field, &event);
+            let extend = event.modifiers.contains(::window::Modifiers::SHIFT);
+            self.sidebar_edit(|caret, text| caret.move_to(text, pos, extend));
+        }
+        // Dragging on from a double click would undo what it selected.
+        self.sidebar.drag_selects = streak < 2;
+        self.dragging.replace((item, event));
+        self.sidebar_field_changed_view();
+    }
+
+    /// A drag that started on the text of `field` has moved.
+    pub(crate) fn drag_sidebar_field(
+        &mut self,
+        item: &UIItem,
+        field: SidebarFocus,
+        event: &MouseEvent,
+    ) {
+        if !self.sidebar.drag_selects || self.sidebar.focus.as_ref() != Some(&field) {
+            return;
+        }
+        let pos = self.sidebar_field_pos_at(item, &field, event);
+        self.sidebar_edit(|caret, text| caret.move_to(text, pos, true));
+        self.sidebar_field_changed_view();
+    }
+
+    /// The cursor or selection moved: redraw, the text being as it was.
+    fn sidebar_field_changed_view(&mut self) {
+        match self.sidebar.focus {
+            Some(SidebarFocus::FilesPath) => self.files_changed(),
+            _ => self.invalidate_sidebar(),
+        }
+    }
+
+    /// Carry out what a text key did in the focused field.
+    fn apply_sidebar_edit(&mut self, edit: Edit) {
+        let edited = matches!(edit, Edit::Edited | Edit::Cut(_));
+        match edit {
+            Edit::Copy(text) | Edit::Cut(text) => {
+                if let Some(window) = self.window.as_ref() {
+                    window.set_clipboard(::window::Clipboard::Clipboard, text);
+                }
+            }
+            Edit::Paste => self.sidebar_paste(::window::Clipboard::Clipboard),
+            Edit::Moved | Edit::Edited | Edit::Nothing => {}
+        }
+        if edited {
+            self.sidebar_field_edited();
+        } else {
+            self.sidebar_field_changed_view();
+        }
     }
 
     pub fn close_sidebar_menu(&mut self) {
@@ -719,6 +884,7 @@ impl super::TermWindow {
         let name = with_store(|store| store.tree().find(id).map(|n| n.name.clone()));
         match name {
             Some(name) => {
+                self.sidebar.caret = Caret::at_end(&name);
                 self.sidebar.edit_buffer = name;
                 self.sidebar.focus = Some(SidebarFocus::Rename(id));
                 self.sidebar.selected = Some(id);
@@ -1009,11 +1175,14 @@ impl super::TermWindow {
             None => return false,
         };
 
-        if let KeyCode::Char('v') | KeyCode::Char('V') = key {
-            if mods.contains(KeyModifiers::CTRL) {
-                self.sidebar_paste(::window::Clipboard::Clipboard);
-                return true;
-            }
+        // Moving, selecting, deleting and the clipboard work alike in every
+        // field; none of them holds a password.
+        let edit = self
+            .sidebar_edit(|caret, text| text_edit::edit_key(caret, text, key, mods, false))
+            .flatten();
+        if let Some(edit) = edit {
+            self.apply_sidebar_edit(edit);
+            return true;
         }
 
         match focus {
@@ -1049,17 +1218,14 @@ impl super::TermWindow {
                 self.sidebar_scroll(1);
                 return true;
             }
-            (KeyCode::Backspace, _) => {
-                self.sidebar.search.pop();
-                self.sidebar.scroll_offset = 0;
-            }
             (KeyCode::Char('u'), KeyModifiers::CTRL) => {
                 self.sidebar.search.clear();
+                self.sidebar.caret = Caret::default();
                 self.sidebar.scroll_offset = 0;
             }
             (KeyCode::Char(c), KeyModifiers::NONE) | (KeyCode::Char(c), KeyModifiers::SHIFT) => {
-                self.sidebar.search.push(*c);
-                self.sidebar.scroll_offset = 0;
+                self.sidebar_insert_text(&c.to_string());
+                return true;
             }
             _ => return false,
         }
@@ -1083,14 +1249,13 @@ impl super::TermWindow {
                     with_store(|store| store.mutate(|tree| tree.rename(id, name)));
                 }
             }
-            (KeyCode::Backspace, _) => {
-                self.sidebar.edit_buffer.pop();
-            }
             (KeyCode::Char('u'), KeyModifiers::CTRL) => {
                 self.sidebar.edit_buffer.clear();
+                self.sidebar.caret = Caret::default();
             }
             (KeyCode::Char(c), KeyModifiers::NONE) | (KeyCode::Char(c), KeyModifiers::SHIFT) => {
-                self.sidebar.edit_buffer.push(*c);
+                self.sidebar_insert_text(&c.to_string());
+                return true;
             }
             _ => return false,
         }
@@ -1124,11 +1289,16 @@ impl super::TermWindow {
 
         match item.item_type.clone() {
             UIItemType::SidebarNode(id) => self.mouse_event_sidebar_node(item, id, event),
+            // The box around the text, or the room after it.
             UIItemType::SidebarSearch => {
                 if matches!(event.kind, WMEK::Press(MousePress::Left)) {
                     self.sidebar.focus = Some(SidebarFocus::Search);
+                    self.sidebar.caret = Caret::at_end(&self.sidebar.search);
                     self.invalidate_sidebar();
                 }
+            }
+            UIItemType::SidebarFieldText(field) => {
+                self.mouse_event_sidebar_field(item, field, event);
             }
             UIItemType::SidebarMenuItem(action) => {
                 if matches!(event.kind, WMEK::Press(MousePress::Left)) {

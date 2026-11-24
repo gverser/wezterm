@@ -15,6 +15,7 @@ use crate::sftp::transfer::{run_download, run_upload, Direction, TransferJob};
 use crate::sftp::{FilesAction, FilesConn, FilesMenu, FilesMenuAction};
 use crate::termwindow::form::{Field, FormButton, FormModal, FormState};
 use crate::termwindow::sidebar::SidebarFocus;
+use crate::termwindow::text_edit::Caret;
 use crate::termwindow::{TermWindowNotif, UIItem, UIItemType};
 use ::window::{Clipboard, MouseEvent, MouseEventKind as WMEK, MousePress, WindowOps};
 use mux::domain::DomainId;
@@ -924,12 +925,12 @@ impl crate::TermWindow {
 
     // --- path bar -------------------------------------------------------
 
-    fn files_begin_path_edit(&mut self) {
+    pub(crate) fn files_begin_path_edit(&mut self) {
         let Some(cwd) = self.files_conn().map(|c| c.cwd.clone()) else {
             return;
         };
+        self.sidebar.caret = Caret::all(&cwd);
         self.files.path_edit = Some(cwd);
-        self.files.path_fresh = true;
         self.sidebar.focus = Some(SidebarFocus::FilesPath);
         self.sidebar.composing = None;
         self.files_changed();
@@ -951,36 +952,19 @@ impl crate::TermWindow {
                     }
                 }
             }
-            (KeyCode::Backspace, _) => {
-                self.files.path_fresh = false;
-                if let Some(text) = self.files.path_edit.as_mut() {
-                    text.pop();
-                }
-            }
             (KeyCode::Char('u'), KeyModifiers::CTRL) => {
-                self.files.path_fresh = false;
                 if let Some(text) = self.files.path_edit.as_mut() {
                     text.clear();
                 }
+                self.sidebar.caret = Caret::default();
             }
             (KeyCode::Char(c), KeyModifiers::NONE) | (KeyCode::Char(c), KeyModifiers::SHIFT) => {
-                self.files_path_type(&c.to_string());
+                self.sidebar_insert_text(&c.to_string());
             }
             _ => return false,
         }
         self.files_changed();
         true
-    }
-
-    /// Text typed or committed by the IME into the path bar.
-    pub fn files_path_type(&mut self, text: &str) {
-        let fresh = std::mem::take(&mut self.files.path_fresh);
-        if let Some(path) = self.files.path_edit.as_mut() {
-            if fresh {
-                path.clear();
-            }
-            path.push_str(text);
-        }
     }
 
     // --- mouse ----------------------------------------------------------
@@ -1035,7 +1019,15 @@ impl crate::TermWindow {
                 }
             }
             UIItemType::FilesToolbar(action) if left => self.files_action(action),
-            UIItemType::FilesPath if left => self.files_begin_path_edit(),
+            // Beside the text of a path being edited the cursor goes to the
+            // end, as in any field; the text itself is a SidebarFieldText.
+            UIItemType::FilesPath if left => match self.files.path_edit.as_deref() {
+                Some(text) if self.sidebar.focus == Some(SidebarFocus::FilesPath) => {
+                    self.sidebar.caret = Caret::at_end(text);
+                    self.files_changed();
+                }
+                _ => self.files_begin_path_edit(),
+            },
             UIItemType::FilesFollow if left => self.files_toggle_follow(domain_id),
             UIItemType::FilesMenuItem(action) if left => self.files_menu_action(action),
             _ => {}

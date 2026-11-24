@@ -29,6 +29,9 @@ pub mod palette {
     pub const MENU_SEPARATOR: u32 = 0x353b45;
     pub const ROW_HOVER: u32 = 0x252a32;
     pub const ROW_SELECTED: u32 = 0x1f3557;
+    /// Selected text in a field. It has to show on a row that is itself
+    /// selected, as one being renamed is.
+    pub const SELECTION: u32 = 0x2d6099;
     pub const ACCENT: u32 = 0x4c8dff;
     /// A menu item under the pointer, and the primary button.
     pub const MENU_HOVER: u32 = 0x2f6feb;
@@ -389,6 +392,23 @@ mod test {
         assert_eq!(kinds, vec![false, false, true, false, true, false]);
         assert_eq!(menu_height(&rows, 28., 9., 4.), 4. * 28. + 2. * 9. + 8.);
         assert!(menu_rows(vec![]).is_empty());
+    }
+
+    #[test]
+    fn selected_text_in_a_field_reads_and_shows_up() {
+        // Selected text is drawn in TEXT_STRONG.
+        let ratio = contrast(palette::TEXT_STRONG, palette::SELECTION);
+        assert!(ratio >= 4.5, "text on the selection: {:.2}", ratio);
+        // Against what a field can be drawn on: a form's well, a sidebar
+        // field, and a row being renamed.
+        for (what, ground) in [
+            ("panel", palette::PANEL),
+            ("raised", palette::RAISED),
+            ("selected row", palette::ROW_SELECTED),
+        ] {
+            let ratio = contrast(palette::SELECTION, ground);
+            assert!(ratio >= 1.5, "selection on {}: {:.2}", what, ratio);
+        }
     }
 
     #[test]

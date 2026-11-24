@@ -212,13 +212,11 @@ pub struct FilesConn {
 #[derive(Default)]
 pub struct FilesUi {
     pub conns: HashMap<DomainId, FilesConn>,
-    /// The path bar's text while it is being edited.
+    /// The path bar's text while it is being edited. Editing starts with all
+    /// of it selected, so that the first thing typed replaces it, as in a
+    /// file manager's address bar; a relative path still goes below the
+    /// current directory. The cursor is `SidebarState::caret`.
     pub path_edit: Option<String>,
-    /// The path bar was just clicked and still holds the whole current path
-    /// as if selected: the first thing typed replaces it, as in a file
-    /// manager's address bar. A relative path still goes below the current
-    /// directory.
-    pub path_fresh: bool,
     pub menu: Option<FilesMenu>,
     /// Bumped whenever anything the page draws changes; part of the
     /// sidebar's cache key.

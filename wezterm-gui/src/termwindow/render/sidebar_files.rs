@@ -7,6 +7,7 @@ use crate::sftp::{FilesAction, FilesConn};
 use crate::termwindow::box_model::*;
 use crate::termwindow::render::sidebar::text_run;
 use crate::termwindow::sidebar::{SidebarFocus, SIDEBAR_LINE_HEIGHT};
+use crate::termwindow::text_edit::segment_elements;
 use crate::termwindow::theme::{fill, icon, lin, palette, px, rounded, row_side_colors};
 use crate::termwindow::UIItemType;
 use crate::utilsprites::RenderMetrics;
@@ -15,11 +16,7 @@ use config::{Dimension, DimensionContext};
 use std::rc::Rc;
 use termwiz::cell::unicode_column_width;
 use wezterm_font::LoadedFont;
-use wezterm_term::color::ColorPalette;
 use window::color::LinearRgba;
-
-/// Room given to text being measured, so that nothing clips it.
-const MEASURE_WIDTH: f32 = 100_000.;
 
 const TOOLBAR: [FilesAction; 5] = [
     FilesAction::Up,
@@ -77,31 +74,8 @@ fn plain_colors(bg: LinearRgba, fg: LinearRgba) -> ElementColors {
 impl crate::TermWindow {
     /// Width of `text` in the sidebar's font, in pixels.
     pub(crate) fn files_text_width(&self, text: &str) -> Option<f32> {
-        let (font, metrics) = self.sidebar_font().ok()?;
-        let bounds = self.sidebar_panel_bounds();
-        let context = LayoutContext {
-            height: DimensionContext {
-                dpi: self.dimensions.dpi as f32,
-                pixel_max: bounds.height(),
-                pixel_cell: metrics.cell_size.height as f32,
-            },
-            width: DimensionContext {
-                dpi: self.dimensions.dpi as f32,
-                // Don't let the panel's edge clip what is being measured.
-                pixel_max: MEASURE_WIDTH,
-                pixel_cell: metrics.cell_size.width as f32,
-            },
-            bounds: euclid::rect(0., 0., MEASURE_WIDTH, bounds.height()),
-            metrics: &metrics,
-            gl_state: self.render_state.as_ref()?,
-            zindex: 10,
-        };
-        self.compute_element(
-            &context,
-            &Element::new(&font, ElementContent::Text(text.to_string())),
-        )
-        .ok()
-        .map(|e| e.bounds.width())
+        let (font, _) = self.sidebar_font().ok()?;
+        self.text_pixel_width(&font, text)
     }
 
     /// The panel's padding: half a cell of the sidebar's font.
@@ -172,7 +146,6 @@ impl crate::TermWindow {
         &self,
         font: &Rc<LoadedFont>,
         metrics: &RenderMetrics,
-        palette: &ColorPalette,
         bounds: RectF,
         pad: f32,
     ) -> anyhow::Result<ComputedElement> {
@@ -190,7 +163,7 @@ impl crate::TermWindow {
                 children.push(self.sidebar_hint_element(hint, font, width, pad));
             }
             Some(conn) => {
-                children.push(self.files_path_element(conn, font, metrics, palette, width));
+                children.push(self.files_path_element(conn, font, metrics, width));
                 children.push(self.files_toolbar_element(font, width));
                 children.push(self.files_follow_element(conn, font, width, pad));
                 for line in self.files_notice_lines(conn) {
@@ -420,37 +393,38 @@ impl crate::TermWindow {
         conn: &FilesConn,
         font: &Rc<LoadedFont>,
         metrics: &RenderMetrics,
-        palette_: &ColorPalette,
         width: f32,
     ) -> Element {
-        let editing = self.sidebar.focus == Some(SidebarFocus::FilesPath);
-        let room = self.sidebar_field_room(width);
-        let text = match (&self.files.path_edit, editing) {
-            (Some(text), true) => {
-                let composing = self.sidebar.composing.as_deref().unwrap_or("");
-                let text = crate::sftp::model::display_path(text);
-                self.files_fit(&format!("{text}{composing}_"), room, elide_left)
-            }
-            _ if conn.cwd.is_empty() => "…".to_string(),
-            _ => self.files_fit(
-                &crate::sftp::model::display_path(&conn.cwd),
-                room,
-                elide_left,
+        let field = SidebarFocus::FilesPath;
+        let editing = self.sidebar.focus.as_ref() == Some(&field);
+        let (runs, color) = match (&self.files.path_edit, editing) {
+            (Some(_), true) => (
+                segment_elements(
+                    font,
+                    self.sidebar_field_view(&field).segments(),
+                    self.dimensions.dpi as f32,
+                ),
+                palette::TEXT_STRONG,
             ),
+            _ => {
+                let text = if conn.cwd.is_empty() {
+                    "…".to_string()
+                } else {
+                    self.files_fit(
+                        &crate::sftp::model::display_path(&conn.cwd),
+                        self.sidebar_field_room(width),
+                        elide_left,
+                    )
+                };
+                (
+                    vec![Element::new(font, ElementContent::Text(text))],
+                    palette::TEXT,
+                )
+            }
         };
-        let raised = lin(palette::RAISED);
-        // Drawn as a selection while typing would replace it.
-        let colors = if editing && self.files.path_fresh {
-            plain_colors(
-                palette_.selection_bg.to_linear(),
-                palette_.selection_fg.to_linear(),
-            )
-        } else if editing {
-            fill(raised, lin(palette::TEXT_STRONG))
-        } else {
-            fill(raised, lin(palette::TEXT))
-        };
-        let text_element = Element::new(font, ElementContent::Text(text)).colors(colors);
+        let text_element = Element::new(font, ElementContent::Children(runs))
+            .colors(fill(lin(palette::RAISED), lin(color)))
+            .item_type(UIItemType::SidebarFieldText(field));
         self.sidebar_field(font, metrics, vec![text_element], editing, width)
             .item_type(UIItemType::FilesPath)
     }

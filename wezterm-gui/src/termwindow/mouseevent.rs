@@ -49,6 +49,7 @@ impl super::TermWindow {
             | UIItemType::SidebarBackground
             | UIItemType::SidebarNode(_)
             | UIItemType::SidebarSearch
+            | UIItemType::SidebarFieldText(_)
             | UIItemType::SidebarResizeHandle
             | UIItemType::SidebarMenuItem(_)
             | UIItemType::SidebarHeaderAction(_)
@@ -79,6 +80,7 @@ impl super::TermWindow {
             | UIItemType::SidebarBackground
             | UIItemType::SidebarNode(_)
             | UIItemType::SidebarSearch
+            | UIItemType::SidebarFieldText(_)
             | UIItemType::SidebarResizeHandle
             | UIItemType::SidebarMenuItem(_)
             | UIItemType::SidebarHeaderAction(_)
@@ -538,6 +540,17 @@ impl super::TermWindow {
             UIItemType::PaneTab { .. } => {
                 self.drag_pane_tab(item, start_event, event, context);
             }
+            UIItemType::ModalItem(index) => {
+                if let Some(modal) = self.get_modal() {
+                    modal.ui_item_event(index, &item, &event, self);
+                }
+                self.dragging.replace((item, start_event));
+                context.invalidate();
+            }
+            UIItemType::SidebarFieldText(ref field) => {
+                self.drag_sidebar_field(&item, field.clone(), &event);
+                self.dragging.replace((item, start_event));
+            }
             _ => {
                 log::error!("drag not implemented for {:?}", item);
             }
@@ -583,6 +596,7 @@ impl super::TermWindow {
             UIItemType::SidebarBackground
             | UIItemType::SidebarNode(_)
             | UIItemType::SidebarSearch
+            | UIItemType::SidebarFieldText(_)
             | UIItemType::SidebarResizeHandle
             | UIItemType::SidebarMenuItem(_)
             | UIItemType::SidebarHeaderAction(_)
@@ -605,7 +619,10 @@ impl super::TermWindow {
             }
             UIItemType::ModalItem(index) => {
                 if let Some(modal) = self.get_modal() {
-                    modal.ui_item_event(index, &event, self);
+                    let drags = modal.ui_item_event(index, &item, &event, self);
+                    if drags && event.kind == WMEK::Press(MousePress::Left) {
+                        self.dragging.replace((item, event));
+                    }
                 }
             }
             UIItemType::PopupBackground => {}

@@ -76,8 +76,8 @@ pub struct FormState {
     pub fields: Vec<Field>,
     pub buttons: Vec<FormButton>,
     pub focus: usize,
-    /// Position of the cursor in the focused field, counted in chars.
-    pub cursor: usize,
+    /// The cursor and selection in the focused field.
+    pub caret: Caret,
     /// Uncommitted IME text, drawn at the cursor.
     pub composing: Option<String>,
     pub reveal_password: bool,
@@ -95,7 +95,7 @@ impl FormState {
             fields,
             buttons,
             focus: 0,
-            cursor: 0,
+            caret: Caret::default(),
             composing: None,
             reveal_password: false,
             errors: vec![],
@@ -143,88 +143,81 @@ impl FormState {
         self.fields.iter().position(|f| f.label == label)
     }
 
-    fn focused_text_field(&mut self) -> Option<&mut Field> {
-        self.fields
-            .get_mut(self.focus)
-            .filter(|f| f.is_editable_text())
-    }
-
-    fn byte_offset(value: &str, chars: usize) -> usize {
-        value
-            .char_indices()
-            .nth(chars)
-            .map(|(i, _)| i)
-            .unwrap_or(value.len())
-    }
-
     fn edited(&mut self) {
         let focus = self.focus;
         self.errors.retain(|(i, _)| *i != focus);
     }
 
+    /// Type or paste `text` into the focused field, over its selection.
     pub fn insert(&mut self, text: &str) {
         let text: String = text.chars().filter(|c| *c != '\r' && *c != '\n').collect();
         if text.is_empty() {
             return;
         }
-        let cursor = self.cursor;
-        let Some(field) = self.focused_text_field() else {
+        let Some(field) = self
+            .fields
+            .get_mut(self.focus)
+            .filter(|f| f.is_editable_text())
+        else {
             return;
         };
-        let at = Self::byte_offset(&field.value, cursor);
-        field.value.insert_str(at, &text);
-        self.cursor += text.chars().count();
+        self.caret.insert(&mut field.value, &text);
         self.edited();
     }
 
-    pub fn backspace(&mut self) {
-        if self.cursor == 0 {
+    /// A key for the focused field's text: see [`text_edit::edit_key`].
+    /// None when it isn't one, or the focused field takes no text. A
+    /// password field never gives up its text, shown or not.
+    pub fn edit_key(&mut self, key: &KeyCode, mods: KeyModifiers) -> Option<Edit> {
+        let field = self
+            .fields
+            .get_mut(self.focus)
+            .filter(|f| f.is_editable_text())?;
+        let secret = field.kind == FieldKind::Password;
+        let edit = text_edit::edit_key(&mut self.caret, &mut field.value, key, mods, secret)?;
+        if matches!(edit, Edit::Edited | Edit::Cut(_)) {
+            self.edited();
+        }
+        Some(edit)
+    }
+
+    /// A click on text field `i` landing at char `pos`: the cursor goes
+    /// there. `extend` -- shift held, or a drag -- selects from where the
+    /// cursor was, within the focused field only.
+    pub fn place(&mut self, i: usize, pos: usize, extend: bool) {
+        if !self.fields.get(i).map_or(false, |f| f.is_editable_text()) {
             return;
         }
-        let cursor = self.cursor;
-        let Some(field) = self.focused_text_field() else {
-            return;
-        };
-        let at = Self::byte_offset(&field.value, cursor - 1);
-        field.value.remove(at);
-        self.cursor -= 1;
-        self.edited();
+        let extend = extend && i == self.focus;
+        if i != self.focus {
+            self.focus_field(i);
+        }
+        self.caret.move_to(&self.fields[i].value, pos, extend);
     }
 
-    pub fn delete(&mut self) {
-        let cursor = self.cursor;
-        let Some(field) = self.focused_text_field() else {
-            return;
-        };
-        if cursor >= field.value.chars().count() {
+    /// A double click on text field `i`: all of it selected.
+    pub fn select_field(&mut self, i: usize) {
+        if !self.fields.get(i).map_or(false, |f| f.is_editable_text()) {
             return;
         }
-        let at = Self::byte_offset(&field.value, cursor);
-        field.value.remove(at);
-        self.edited();
+        self.focus_field(i);
+        self.caret.select_all(&self.fields[i].value);
     }
 
-    fn focused_len(&self) -> usize {
-        self.fields
-            .get(self.focus)
-            .map(|f| f.value.chars().count())
-            .unwrap_or(0)
-    }
-
-    pub fn left(&mut self) {
-        self.cursor = self.cursor.saturating_sub(1);
-    }
-
-    pub fn right(&mut self) {
-        self.cursor = (self.cursor + 1).min(self.focused_len());
-    }
-
-    pub fn home(&mut self) {
-        self.cursor = 0;
-    }
-
-    pub fn end(&mut self) {
-        self.cursor = self.focused_len();
+    /// Text field `i` as it is drawn. Only the focused field shows its
+    /// cursor and selection.
+    pub fn view(&self, i: usize) -> FieldView {
+        let focused = i == self.focus && self.fields.get(i).map_or(false, |f| f.enabled);
+        let composing = if focused {
+            self.display_composing(i)
+        } else {
+            String::new()
+        };
+        FieldView::new(
+            &self.display_value(i),
+            focused.then_some(self.caret),
+            &composing,
+        )
     }
 
     fn step_focus(&mut self, delta: isize) {
@@ -255,7 +248,7 @@ impl FormState {
     pub fn focus_field(&mut self, i: usize) {
         if self.fields.get(i).map(|f| f.enabled).unwrap_or(false) {
             self.focus = i;
-            self.cursor = self.focused_len();
+            self.caret = Caret::at_end(&self.fields[i].value);
             self.composing = None;
         }
     }
@@ -338,14 +331,15 @@ impl FormState {
 
 use crate::termwindow::box_model::*;
 use crate::termwindow::modal::Modal;
+use crate::termwindow::text_edit::{self, Caret, Edit, FieldView};
 use crate::termwindow::theme::palette;
-use crate::termwindow::{DimensionContext, TermWindowNotif, UIItemType};
+use crate::termwindow::{DimensionContext, TermWindowNotif, UIItem, UIItemType};
 use crate::utilsprites::RenderMetrics;
 use crate::TermWindow;
 use ::window::{MouseEventKind as WMEK, MousePress, WindowOps};
 use config::keyassignment::KeyAssignment;
 use config::Dimension;
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use termwiz::cell::unicode_column_width;
 use wezterm_term::{KeyCode, KeyModifiers, MouseEvent};
 use window::color::LinearRgba;
@@ -463,6 +457,8 @@ pub struct FormModal {
     element: RefCell<Option<Vec<ComputedElement>>>,
     targets: RefCell<Vec<Target>>,
     cursor_rect: RefCell<Option<::window::Rect>>,
+    /// The left button went down on a text field, and moving it selects.
+    drag_selects: Cell<bool>,
     validate: Validate,
     on_submit: Submit,
     on_change: Change,
@@ -478,6 +474,7 @@ impl FormModal {
             element: RefCell::new(None),
             targets: RefCell::new(vec![]),
             cursor_rect: RefCell::new(None),
+            drag_selects: Cell::new(false),
             validate: Box::new(|_| vec![]),
             on_submit: Box::new(|_, _| {}),
             on_change: Box::new(|_| {}),
@@ -585,6 +582,38 @@ impl FormModal {
             }
         })
         .detach();
+    }
+
+    /// Carry out what a text key did: the clipboard part, then a redraw.
+    fn apply_edit(&self, edit: Edit, term_window: &mut TermWindow) {
+        match edit {
+            Edit::Copy(text) | Edit::Cut(text) => {
+                if let Some(window) = term_window.window.as_ref() {
+                    window.set_clipboard(::window::Clipboard::Clipboard, text);
+                }
+            }
+            Edit::Paste => self.paste(term_window),
+            Edit::Moved | Edit::Edited | Edit::Nothing => {}
+        }
+        self.changed(term_window);
+    }
+
+    /// The char of text field `i` a pointer at `event` is nearest to; `item`
+    /// is where the field's text is drawn.
+    fn pos_at(
+        &self,
+        i: usize,
+        item: &UIItem,
+        event: &::window::MouseEvent,
+        term_window: &TermWindow,
+    ) -> usize {
+        let view = self.state.borrow().view(i);
+        let font = match term_window.fonts.default_font() {
+            Ok(font) => font,
+            Err(_) => return view.len(),
+        };
+        let x = event.coords.x as f32 - item.x as f32;
+        view.pos_at_x(x, |s| term_window.text_pixel_width(&font, s).unwrap_or(0.))
     }
 
     fn activate(&self, target: Target, term_window: &mut TermWindow) {
@@ -756,14 +785,9 @@ impl FormModal {
                 }
                 FieldKind::Text | FieldKind::Password => {
                     let placeholder = state.placeholder_shown(i);
-                    let mut shown = state.display_value(i);
-                    if focused && field.enabled {
-                        let at = FormState::byte_offset(&shown, state.cursor);
-                        let composing = state.display_composing(i);
-                        shown.insert_str(at, &format!("{composing}\u{258f}"));
-                    }
+                    let mut segments = state.view(i).segments();
                     if let Some(placeholder) = placeholder {
-                        shown.push_str(placeholder);
+                        segments.push(text_edit::Segment::Text(placeholder.to_string()));
                     }
                     let mut c = if !field.enabled {
                         fill(lin(palette::BASE), dim_text)
@@ -780,7 +804,8 @@ impl FormModal {
                     } else {
                         lin(palette::CARD_EDGE)
                     };
-                    let mut e = Element::new(&font, ElementContent::Text(shown))
+                    let runs = text_edit::segment_elements(&font, segments, dpi);
+                    let mut e = Element::new(&font, ElementContent::Children(runs))
                         .colors(c)
                         .border_corners(Some(rounded(radius - one)))
                         .min_width(Some(Dimension::Cells(value_cells as f32)));
@@ -958,16 +983,16 @@ impl FormModal {
                 .ui_items()
                 .into_iter()
                 .find(|item| item.item_type == UIItemType::ModalItem(index))?;
-            let shown = state.display_value(state.focus);
-            let prefix: String = shown.chars().take(state.cursor).collect();
-            let composing = state.display_composing(state.focus);
-            let cells =
-                unicode_column_width(&prefix, None) + unicode_column_width(&composing, None);
+            // Measured as drawn: a CJK glyph from a fallback font need not
+            // be two cells wide.
+            let view = state.view(state.focus);
+            let mut before = view.prefix(state.caret.pos);
+            before.push_str(&view.composing);
+            let x = term_window
+                .text_pixel_width(&font, &before)
+                .unwrap_or_else(|| unicode_column_width(&before, None) as f32 * cell_w);
             Some(::window::Rect::new(
-                ::window::Point::new(
-                    item.x as isize + (cells as f32 * cell_w) as isize,
-                    item.y as isize,
-                ),
+                ::window::Point::new(item.x as isize + x as isize, item.y as isize),
                 metrics.cell_size,
             ))
         });
@@ -985,6 +1010,22 @@ impl Modal for FormModal {
                 self.paste(term_window);
                 true
             }
+            // A copy key bound to something other than Ctrl+C: the same as
+            // Ctrl+C in the focused field, which never copies a password.
+            // With no text field focused it copies what it always did.
+            KeyAssignment::CopyTo(_) => {
+                let edit = self
+                    .state
+                    .borrow_mut()
+                    .edit_key(&KeyCode::Char('c'), KeyModifiers::CTRL);
+                match edit {
+                    Some(edit) => {
+                        self.apply_edit(edit, term_window);
+                        true
+                    }
+                    None => false,
+                }
+            }
             _ => false,
         }
     }
@@ -1000,6 +1041,11 @@ impl Modal for FormModal {
         mods: KeyModifiers,
         term_window: &mut TermWindow,
     ) -> anyhow::Result<bool> {
+        let edit = self.state.borrow_mut().edit_key(&key, mods);
+        if let Some(edit) = edit {
+            self.apply_edit(edit, term_window);
+            return Ok(true);
+        }
         let is_choice = {
             let state = self.state.borrow();
             matches!(
@@ -1037,12 +1083,17 @@ impl Modal for FormModal {
             {
                 self.state.borrow_mut().choice_step(1)
             }
-            (KeyCode::LeftArrow, KeyModifiers::NONE) => self.state.borrow_mut().left(),
-            (KeyCode::RightArrow, KeyModifiers::NONE) => self.state.borrow_mut().right(),
-            (KeyCode::Home, KeyModifiers::NONE) => self.state.borrow_mut().home(),
-            (KeyCode::End, KeyModifiers::NONE) => self.state.borrow_mut().end(),
-            (KeyCode::Backspace, KeyModifiers::NONE) => self.state.borrow_mut().backspace(),
-            (KeyCode::Delete, KeyModifiers::NONE) => self.state.borrow_mut().delete(),
+            // On a field that takes no text these keys do nothing, and the
+            // form keeps them all the same, as it always has.
+            (
+                KeyCode::LeftArrow
+                | KeyCode::RightArrow
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::Backspace
+                | KeyCode::Delete,
+                KeyModifiers::NONE,
+            ) => {}
             (KeyCode::Char(c), KeyModifiers::NONE) | (KeyCode::Char(c), KeyModifiers::SHIFT) => {
                 let too_early = enter_too_early(self.enter_guard, std::time::Instant::now());
                 let what = typed(&self.state.borrow(), c, too_early);
@@ -1125,17 +1176,48 @@ impl Modal for FormModal {
     fn ui_item_event(
         &self,
         index: usize,
+        item: &UIItem,
         event: &::window::MouseEvent,
         term_window: &mut TermWindow,
     ) -> bool {
-        if event.kind != WMEK::Press(MousePress::Left) {
-            return true;
-        }
         let target = self.targets.borrow().get(index).cloned();
-        if let Some(target) = target {
-            self.activate(target, term_window);
+        match (&event.kind, target) {
+            (WMEK::Press(MousePress::Left), Some(Target::Field(i))) => {
+                let streak = term_window
+                    .last_mouse_click
+                    .as_ref()
+                    .map_or(1, |click| click.streak);
+                if streak >= 2 {
+                    self.state.borrow_mut().select_field(i);
+                } else {
+                    let pos = self.pos_at(i, item, event, term_window);
+                    let extend = event.modifiers.contains(::window::Modifiers::SHIFT);
+                    self.state.borrow_mut().place(i, pos, extend);
+                }
+                // Dragging on from a double click would undo what it
+                // selected.
+                self.drag_selects.set(streak < 2);
+                self.changed(term_window);
+                true
+            }
+            // A drag that started on field i, wherever the pointer is now.
+            (WMEK::Move, Some(Target::Field(i)))
+                if event.mouse_buttons.contains(::window::MouseButtons::LEFT)
+                    && self.drag_selects.get()
+                    && self.state.borrow().focus == i =>
+            {
+                let pos = self.pos_at(i, item, event, term_window);
+                self.state.borrow_mut().place(i, pos, true);
+                self.changed(term_window);
+                true
+            }
+            (WMEK::Press(MousePress::Left), Some(target)) => {
+                self.drag_selects.set(false);
+                self.activate(target, term_window);
+                false
+            }
+            _ => false,
         }
-        true
     }
 
     fn captures_mouse(&self) -> bool {
@@ -1146,6 +1228,7 @@ impl Modal for FormModal {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::termwindow::text_edit::Segment;
 
     #[test]
     fn white_button_text_stays_readable_in_every_state() {
@@ -1316,50 +1399,165 @@ mod test {
         );
     }
 
+    fn press(f: &mut FormState, key: KeyCode, mods: KeyModifiers) -> Option<Edit> {
+        f.edit_key(&key, mods)
+    }
+
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+    const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
+    const CTRL: KeyModifiers = KeyModifiers::CTRL;
+
     #[test]
     fn new_form_focuses_first_field_at_end() {
         let f = form();
         assert_eq!(f.focus, 0);
-        assert_eq!(f.cursor, 2);
+        assert_eq!(f.caret, Caret::at(2));
     }
 
     #[test]
     fn insert_at_cursor_handles_multibyte() {
         let mut f = form();
-        f.left();
+        press(&mut f, KeyCode::LeftArrow, NONE);
         f.insert("中");
         assert_eq!(f.fields[0].value, "a中b");
-        assert_eq!(f.cursor, 2);
+        assert_eq!(f.caret, Caret::at(2));
     }
 
     #[test]
     fn backspace_and_delete_respect_cursor() {
         let mut f = form();
         f.insert("中文");
-        f.left();
-        f.backspace();
+        press(&mut f, KeyCode::LeftArrow, NONE);
+        press(&mut f, KeyCode::Backspace, NONE);
         assert_eq!(f.fields[0].value, "ab文");
-        assert_eq!(f.cursor, 2);
-        f.delete();
+        assert_eq!(f.caret, Caret::at(2));
+        press(&mut f, KeyCode::Delete, NONE);
         assert_eq!(f.fields[0].value, "ab");
-        f.home();
-        f.backspace();
+        press(&mut f, KeyCode::Home, NONE);
+        press(&mut f, KeyCode::Backspace, NONE);
         assert_eq!(f.fields[0].value, "ab");
-        f.delete();
+        press(&mut f, KeyCode::Delete, NONE);
         assert_eq!(f.fields[0].value, "b");
-        f.end();
-        f.delete();
+        press(&mut f, KeyCode::End, NONE);
+        press(&mut f, KeyCode::Delete, NONE);
         assert_eq!(f.fields[0].value, "b");
     }
 
     #[test]
     fn cursor_moves_stop_at_the_ends() {
         let mut f = form();
-        f.right();
-        assert_eq!(f.cursor, 2);
-        f.home();
-        f.left();
-        assert_eq!(f.cursor, 0);
+        press(&mut f, KeyCode::RightArrow, NONE);
+        assert_eq!(f.caret, Caret::at(2));
+        press(&mut f, KeyCode::Home, NONE);
+        press(&mut f, KeyCode::LeftArrow, NONE);
+        assert_eq!(f.caret, Caret::at(0));
+    }
+
+    #[test]
+    fn ctrl_a_and_ctrl_c_copy_the_focused_field() {
+        let mut f = form();
+        assert_eq!(press(&mut f, KeyCode::Char('a'), CTRL), Some(Edit::Moved));
+        assert_eq!(
+            press(&mut f, KeyCode::Char('c'), CTRL),
+            Some(Edit::Copy("ab".to_string()))
+        );
+        assert_eq!(f.fields[0].value, "ab");
+    }
+
+    #[test]
+    fn a_password_takes_a_paste_but_gives_nothing_to_copy_or_cut() {
+        for reveal in [false, true] {
+            let mut f = form();
+            f.reveal_password = reveal;
+            f.focus_field(1);
+            press(&mut f, KeyCode::Char('a'), CTRL);
+            assert_eq!(press(&mut f, KeyCode::Char('c'), CTRL), Some(Edit::Nothing));
+            assert_eq!(press(&mut f, KeyCode::Char('x'), CTRL), Some(Edit::Nothing));
+            assert_eq!(f.fields[1].value, "secret", "reveal={reveal}");
+            assert_eq!(press(&mut f, KeyCode::Char('v'), CTRL), Some(Edit::Paste));
+            // What the paste brings replaces the selection.
+            f.insert("new");
+            assert_eq!(f.fields[1].value, "new");
+        }
+    }
+
+    #[test]
+    fn cutting_clears_that_fields_error() {
+        let mut f = form();
+        f.errors = vec![(0, "坏".into()), (1, "也坏".into())];
+        press(&mut f, KeyCode::Char('a'), CTRL);
+        assert_eq!(
+            press(&mut f, KeyCode::Char('x'), CTRL),
+            Some(Edit::Cut("ab".to_string()))
+        );
+        assert_eq!(f.fields[0].value, "");
+        assert_eq!(f.errors, vec![(1, "也坏".to_string())]);
+    }
+
+    #[test]
+    fn moving_to_another_field_drops_the_selection() {
+        let mut f = form();
+        press(&mut f, KeyCode::Char('a'), CTRL);
+        f.focus_next();
+        assert_eq!(f.caret, Caret::at(6));
+    }
+
+    #[test]
+    fn keys_on_a_choice_field_are_left_to_it() {
+        let mut f = form();
+        f.focus_field(2);
+        assert_eq!(press(&mut f, KeyCode::LeftArrow, NONE), None);
+        assert_eq!(press(&mut f, KeyCode::Char('c'), CTRL), None);
+    }
+
+    #[test]
+    fn a_click_places_the_cursor_and_a_shift_click_selects() {
+        let mut f = form();
+        // Shift held on another field: just a click there.
+        f.place(3, 0, true);
+        assert_eq!((f.focus, f.caret), (3, Caret::at(0)));
+        f.place(0, 1, false);
+        assert_eq!((f.focus, f.caret), (0, Caret::at(1)));
+        f.place(0, 2, true);
+        assert_eq!(f.caret.selected(&f.fields[0].value), Some("b"));
+        f.place(0, 99, false);
+        assert_eq!(f.caret, Caret::at(2), "clamped to the end");
+    }
+
+    #[test]
+    fn a_double_click_selects_the_whole_field() {
+        let mut f = form();
+        f.select_field(1);
+        assert_eq!(f.focus, 1);
+        assert_eq!(f.caret, Caret::all("secret"));
+    }
+
+    #[test]
+    fn a_choice_or_disabled_field_takes_no_cursor() {
+        let mut f = form();
+        f.place(2, 0, false);
+        f.select_field(2);
+        assert_eq!((f.focus, f.caret), (0, Caret::at(2)));
+        f.fields[3].enabled = false;
+        f.place(3, 0, false);
+        assert_eq!(f.focus, 0);
+    }
+
+    #[test]
+    fn only_the_focused_field_is_drawn_with_cursor_and_selection() {
+        let mut f = form();
+        press(&mut f, KeyCode::LeftArrow, SHIFT);
+        assert_eq!(
+            f.view(0).segments(),
+            vec![
+                Segment::Text("a".into()),
+                Segment::Cursor(String::new()),
+                Segment::Selected("b".into()),
+            ]
+        );
+        assert_eq!(f.view(1).segments(), vec![Segment::Text("••••••".into())]);
+        f.composing = Some("拼".into());
+        assert_eq!(f.view(0).segments()[1], Segment::Cursor("拼".into()));
     }
 
     #[test]
@@ -1380,7 +1578,7 @@ mod test {
     fn focus_lands_at_end_of_value() {
         let mut f = form();
         f.focus_field(1);
-        assert_eq!(f.cursor, "secret".chars().count());
+        assert_eq!(f.caret, Caret::at("secret".chars().count()));
     }
 
     #[test]
@@ -1448,7 +1646,7 @@ mod test {
         let mut f = form();
         f.focus_field(2);
         f.insert("x");
-        f.backspace();
+        assert_eq!(press(&mut f, KeyCode::Backspace, NONE), None);
         assert_eq!(f.fields[2].value, "密码");
     }
 
@@ -1457,7 +1655,7 @@ mod test {
         let mut f = form();
         f.insert("c\r\nd\n");
         assert_eq!(f.fields[0].value, "abcd");
-        assert_eq!(f.cursor, 4);
+        assert_eq!(f.caret, Caret::at(4));
     }
 
     #[test]

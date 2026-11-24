@@ -9,6 +9,7 @@ use crate::termwindow::box_model::*;
 use crate::termwindow::sidebar::{
     is_wsl_domain, tree_row_on_screen, ContextMenu, MenuAction, SidebarFocus, SIDEBAR_LINE_HEIGHT,
 };
+use crate::termwindow::text_edit::segment_elements;
 use crate::termwindow::theme::{
     fill, icon, lin, menu_height, menu_item_hover, menu_rows, palette, px, rounded,
     row_side_colors, MenuEntry, MenuRow,
@@ -19,7 +20,6 @@ use ::window::{Rect, RectF};
 use config::{Dimension, DimensionContext};
 use std::rc::Rc;
 use wezterm_font::LoadedFont;
-use wezterm_term::color::ColorPalette;
 use window::color::LinearRgba;
 
 /// Width of the drag-to-resize strip along the sidebar's right edge.
@@ -57,6 +57,15 @@ fn field_box(font: &Rc<LoadedFont>, inner: Element, edge: LinearRgba, dpi: f32) 
         .padding(BoxDimension::new(Dimension::Pixels(one)))
         .border_corners(Some(rounded(px(dpi, 6.))))
         .colors(fill(edge, edge))
+}
+
+/// A row's fill and text colour.
+fn row_fill(selected: bool) -> (u32, u32) {
+    if selected {
+        (palette::ROW_SELECTED, palette::TEXT_STRONG)
+    } else {
+        (palette::PANEL, palette::TEXT)
+    }
 }
 
 /// A run of text over whatever is behind it; `color` may be inherited, so
@@ -197,10 +206,7 @@ impl crate::TermWindow {
             None => true,
         };
         if stale {
-            // Cloned only for a rebuild: `palette()` needs &mut self to fill
-            // its cache, and build_sidebar borrows self.
-            let palette = self.palette().clone();
-            let computed = self.build_sidebar(&palette)?;
+            let computed = self.build_sidebar()?;
             self.sidebar_computed = Some((generation, computed));
         }
 
@@ -314,7 +320,7 @@ impl crate::TermWindow {
     /// They are returned in draw order, and `resolve_ui_item` hit-tests the
     /// item list in reverse, so the context menu coming last is what makes it
     /// take clicks ahead of the rows underneath it.
-    fn build_sidebar(&self, palette: &ColorPalette) -> anyhow::Result<Vec<ComputedElement>> {
+    fn build_sidebar(&self) -> anyhow::Result<Vec<ComputedElement>> {
         let (font, metrics) = self.sidebar_font()?;
         let whole = self.sidebar_bounds();
         if whole.width() <= 0. || whole.height() <= 0. {
@@ -331,10 +337,7 @@ impl crate::TermWindow {
         }
 
         if self.sidebar.page == SidebarPage::Files {
-            let mut computed = vec![
-                rail,
-                self.build_files_page(&font, &metrics, palette, bounds, pad)?,
-            ];
+            let mut computed = vec![rail, self.build_files_page(&font, &metrics, bounds, pad)?];
             computed.extend(self.files_transfer_element(&font, &metrics, bounds, pad)?);
             computed.push(self.sidebar_resize_handle(&font, &metrics, bounds)?);
             // Last, so that it takes clicks ahead of the rows under it.
@@ -488,32 +491,42 @@ impl crate::TermWindow {
         metrics: &RenderMetrics,
         width: f32,
     ) -> Element {
-        let focused = self.sidebar.focus == Some(SidebarFocus::Search);
+        let field = SidebarFocus::Search;
+        let focused = self.sidebar.focus.as_ref() == Some(&field);
 
-        // The trailing underscore is the only cursor we have here, and without
-        // it a focused-but-empty search box looks identical to an idle one --
-        // which matters, because while it is focused the terminal is not
-        // receiving any keystrokes.
-        let composing = if focused {
-            self.sidebar.composing.as_deref().unwrap_or("")
-        } else {
-            ""
-        };
-
-        let (text, text_color) = match (focused, self.sidebar.search.is_empty()) {
-            (true, _) => (
-                format!("{}{composing}_", self.sidebar.search),
-                palette::TEXT_STRONG,
+        // A focused box always shows its cursor: without it a focused but
+        // empty search box would look identical to an idle one -- which
+        // matters, because while it is focused the terminal is not receiving
+        // any keystrokes.
+        let (runs, text_color) = match (focused, self.sidebar.search.is_empty()) {
+            (false, true) => (
+                vec![Element::new(
+                    font,
+                    ElementContent::Text("搜索会话".to_string()),
+                )],
+                palette::TEXT_HINT,
             ),
-            (false, true) => ("搜索会话".to_string(), palette::TEXT_HINT),
-            (false, false) => (self.sidebar.search.clone(), palette::TEXT),
+            (true, _) | (false, false) => (
+                segment_elements(
+                    font,
+                    self.sidebar_field_view(&field).segments(),
+                    self.dimensions.dpi as f32,
+                ),
+                if focused {
+                    palette::TEXT_STRONG
+                } else {
+                    palette::TEXT
+                },
+            ),
         };
 
         let raised = lin(palette::RAISED);
         let parts = vec![
             Element::new(font, ElementContent::Text(format!("{} ", icon::SEARCH)))
                 .colors(fill(raised, lin(palette::TEXT_FAINT))),
-            Element::new(font, ElementContent::Text(text)).colors(fill(raised, lin(text_color))),
+            Element::new(font, ElementContent::Children(runs))
+                .colors(fill(raised, lin(text_color)))
+                .item_type(UIItemType::SidebarFieldText(field)),
         ];
         self.sidebar_field(font, metrics, parts, focused, width)
             .item_type(UIItemType::SidebarSearch)
@@ -587,11 +600,8 @@ impl crate::TermWindow {
         pad: f32,
     ) -> Element {
         let dpi = self.dimensions.dpi as f32;
-        let (bg, fg) = if selected {
-            (lin(palette::ROW_SELECTED), lin(palette::TEXT_STRONG))
-        } else {
-            (lin(palette::PANEL), lin(palette::TEXT))
-        };
+        let (bg, fg) = row_fill(selected);
+        let (bg, fg) = (lin(bg), lin(fg));
         let widths = row_widths(dpi, width, indent, pad);
         let margin = widths.margin;
         // The selected row's accent bar is its left border; other rows draw
@@ -893,19 +903,37 @@ impl crate::TermWindow {
         let renaming = self.sidebar.focus == Some(SidebarFocus::Rename(row.id));
         let selected = renaming || self.sidebar.selected == Some(row.id);
 
-        let name = if renaming {
-            let composing = self.sidebar.composing.as_deref().unwrap_or("");
-            format!("{}{composing}_", self.sidebar.edit_buffer)
-        } else {
-            row.name.to_string()
-        };
-
         // A node whose last launch failed is drawn in red, so that clicking it
         // and getting nothing doesn't just look like the sidebar is broken.
         let name_color = if self.sidebar.failed.contains(&row.id) {
             lin(palette::DANGER).into()
         } else {
             InheritableColor::Inherited
+        };
+
+        let name = if renaming {
+            let field = SidebarFocus::Rename(row.id);
+            let runs = segment_elements(
+                font,
+                self.sidebar_field_view(&field).segments(),
+                self.dimensions.dpi as f32,
+            );
+            // The runs inherit their colour from this, and an inherited
+            // colour only goes down one level: so not inherited here, but
+            // the colour of the row, which is selected while it is renamed.
+            let text = match name_color {
+                InheritableColor::Inherited => lin(row_fill(true).1).into(),
+                color => color,
+            };
+            Element::new(font, ElementContent::Children(runs))
+                .colors(ElementColors {
+                    border: BorderColor::default(),
+                    bg: LinearRgba::TRANSPARENT.into(),
+                    text,
+                })
+                .item_type(UIItemType::SidebarFieldText(field))
+        } else {
+            text_run(font, row.name.to_string(), name_color)
         };
 
         let chevron = match row.kind {
@@ -926,7 +954,7 @@ impl crate::TermWindow {
         let mut parts = vec![
             chevron,
             text_run(font, format!("{glyph} "), lin(glyph_color).into()),
-            text_run(font, name, name_color),
+            name,
         ];
 
         // How many terminals this session is holding. Sessions keep running in
