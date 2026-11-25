@@ -35,6 +35,10 @@ As features stabilize some brief notes about them will accumulate here.
   released without dragging, and dragging a tab along the bar marks the gap
   with a line and moves the tab on release instead of moving it while the
   pointer goes. See [Dragging tabs](config/lua/config/enable_tab_bar.md#dragging-tabs).
+* The `+` in the title row of the
+  [session sidebar](config/lua/config/session_sidebar_enabled.md) drops down
+  *新建会话* and *新建 SSH 会话* instead of going straight to a plain session,
+  so an ssh session no longer needs a right click.
 * DECRQCRA is now disabled by default to prevent silent screen scraping.
   Set `enable_checksum_rectangular_area = true` to re-enable it.
   Thanks to @jquast! #7701

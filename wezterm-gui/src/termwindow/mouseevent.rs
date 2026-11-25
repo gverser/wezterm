@@ -53,6 +53,7 @@ impl super::TermWindow {
             | UIItemType::SidebarResizeHandle
             | UIItemType::SidebarMenuItem(_)
             | UIItemType::SidebarHeaderAction(_)
+            | UIItemType::SidebarAddMenu
             | UIItemType::PopupBackground
             | UIItemType::SidebarCollapseToggle
             | UIItemType::SidebarPageTab(_)
@@ -84,6 +85,7 @@ impl super::TermWindow {
             | UIItemType::SidebarResizeHandle
             | UIItemType::SidebarMenuItem(_)
             | UIItemType::SidebarHeaderAction(_)
+            | UIItemType::SidebarAddMenu
             | UIItemType::PopupBackground
             | UIItemType::SidebarCollapseToggle
             | UIItemType::SidebarPageTab(_)
@@ -289,13 +291,15 @@ impl super::TermWindow {
         if matches!(event.kind, WMEK::Press(_)) {
             // Any press that isn't on the context menu dismisses it. The menu
             // is drawn last, so it is what `resolve_ui_item` finds first when
-            // the press really is on it.
+            // the press really is on it. The sidebar's `+` decides for itself,
+            // since a press there either drops its menu down or puts it away.
             let on_menu = matches!(
                 ui_item.as_ref().map(|item| &item.item_type),
                 Some(
                     UIItemType::SidebarMenuItem(_)
                         | UIItemType::FilesMenuItem(_)
                         | UIItemType::PopupBackground
+                        | UIItemType::SidebarAddMenu
                 )
             );
             if !on_menu {
@@ -554,6 +558,7 @@ impl super::TermWindow {
             | UIItemType::SidebarResizeHandle
             | UIItemType::SidebarMenuItem(_)
             | UIItemType::SidebarHeaderAction(_)
+            | UIItemType::SidebarAddMenu
             | UIItemType::SidebarCollapseToggle
             | UIItemType::SidebarPageTab(_) => {
                 self.mouse_event_sidebar(item, event, context);

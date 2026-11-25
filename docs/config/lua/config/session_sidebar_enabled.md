@@ -33,7 +33,8 @@ whatever was running under the previous one alive in the background.
 | Right click | 新建会话, 新建 SSH 会话, 新建文件夹, 重命名, 编辑…, 删除 |
 | Drag an entry | Move it, and a folder with everything in it: a line marks the gap it will go into, a highlight the folder it will go inside. Below the last entry is the end of the top level. Not while searching |
 | Drag the right edge | Change the sidebar's width |
-| Click `+` or the new-folder button in the title row | Add a session or a folder, as from the right click menu |
+| Click `+` in the title row | Drop down 新建会话 and 新建 SSH 会话; click `+` again to close it. Either one adds at the top level |
+| Click the new-folder button in the title row | Add a folder at the top level, as from the right click menu |
 | Click the `‹` chevron in the title row | Collapse the sidebar to its tab column; a page tab opens it again |
 | Click a page tab | Switch to that page; on the page already showing, collapse; while collapsed, open on that page |
 
@@ -67,10 +68,10 @@ others running with nothing to reach them.
 
 ### SSH sessions
 
-*新建 SSH 会话* in the right click menu opens a form for the host, port, user
-name and either a password or a private key file; *编辑…* on an ssh entry
-opens the same form, and *新建会话* or *编辑…* on any other entry a form for
-its domain, directory and command. A new entry is only added once its form is
+*新建 SSH 会话*, in the right click menu or under `+` in the title row, opens
+a form for the host, port, user name and either a password or a private key
+file; *编辑…* on an ssh entry opens the same form, and *新建会话* or *编辑…*
+on any other entry a form for its domain, directory and command. A new entry is only added once its form is
 saved. Fields can be filled in any order; <kbd>Tab</kbd> moves
 between them, <kbd>Enter</kbd> saves and <kbd>Esc</kbd> cancels. A blank port
 means the one `~/.ssh/config` gives the host, or 22. Each entry has an icon in

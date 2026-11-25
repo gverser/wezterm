@@ -149,6 +149,31 @@ pub struct ContextMenu {
     pub x: f32,
     pub y: f32,
     pub items: Vec<MenuAction>,
+    /// Dropped down from the title row's `+` rather than opened by a right
+    /// click, so that pressing `+` again closes it.
+    pub from_add_button: bool,
+}
+
+/// What the title row's `+` drops down. A folder has a button of its own
+/// beside it.
+const ADD_MENU: [MenuAction; 2] = [MenuAction::NewSession, MenuAction::NewSshSession];
+
+/// The menu after a left press on the title row's `+`, whose bottom left
+/// corner is at (x, y): its own menu, replacing any other, or none when its
+/// own is already down.
+fn add_menu_after_press(open: Option<&ContextMenu>, x: f32, y: f32) -> Option<ContextMenu> {
+    if open.map_or(false, |menu| menu.from_add_button) {
+        return None;
+    }
+    // As if chosen from the menu over empty space: no target, so a new
+    // session lands at the top level.
+    Some(ContextMenu {
+        target: None,
+        x,
+        y,
+        items: ADD_MENU.to_vec(),
+        from_add_button: true,
+    })
 }
 
 /// A node being dragged to a new place in the tree.
@@ -875,8 +900,18 @@ impl super::TermWindow {
             x,
             y,
             items,
+            from_add_button: false,
         });
         self.sidebar.selected = target.or(self.sidebar.selected);
+        self.invalidate_sidebar();
+    }
+
+    /// A left press on the title row's `+`: drop its menu down from under
+    /// the button, or put it away if it is already down.
+    fn toggle_sidebar_add_menu(&mut self, button: &UIItem) {
+        self.close_files_menu();
+        let (x, y) = (button.x as f32, (button.y + button.height) as f32);
+        self.sidebar.menu = add_menu_after_press(self.sidebar.menu.as_ref(), x, y);
         self.invalidate_sidebar();
     }
 
@@ -1313,6 +1348,13 @@ impl super::TermWindow {
                     self.perform_sidebar_menu_action(action);
                 }
             }
+            // A press here doesn't close the menu on its way in (see
+            // mouse_event_impl), so that a second left press can.
+            UIItemType::SidebarAddMenu => match event.kind {
+                WMEK::Press(MousePress::Left) => self.toggle_sidebar_add_menu(&item),
+                WMEK::Press(_) => self.close_sidebar_menu(),
+                _ => {}
+            },
             UIItemType::SidebarResizeHandle => {
                 context.set_cursor(Some(::window::MouseCursor::SizeLeftRight));
                 if event.kind == WMEK::Press(MousePress::Left) {
@@ -1559,6 +1601,43 @@ mod test {
             [NewSession, NewSshSession, NewFolder, Rename, Edit, Delete].map(|a| a.group()),
             [0, 0, 0, 1, 1, 2]
         );
+    }
+
+    #[test]
+    fn the_add_button_drops_down_both_kinds_of_session_at_the_top_level() {
+        let menu = add_menu_after_press(None, 180., 30.).expect("a press on + opens its menu");
+        assert_eq!(
+            menu.items,
+            vec![MenuAction::NewSession, MenuAction::NewSshSession]
+        );
+        assert_eq!(menu.target, None);
+        assert_eq!((menu.x, menu.y), (180., 30.));
+        assert!(menu.from_add_button);
+    }
+
+    #[test]
+    fn pressing_the_add_button_again_closes_its_menu() {
+        let open = add_menu_after_press(None, 180., 30.).expect("a press on + opens its menu");
+        assert_eq!(add_menu_after_press(Some(&open), 180., 30.), None);
+    }
+
+    #[test]
+    fn the_add_button_replaces_a_right_click_menu_with_its_own() {
+        let right_click = ContextMenu {
+            target: None,
+            x: 40.,
+            y: 300.,
+            items: vec![
+                MenuAction::NewSession,
+                MenuAction::NewSshSession,
+                MenuAction::NewFolder,
+            ],
+            from_add_button: false,
+        };
+        let menu = add_menu_after_press(Some(&right_click), 180., 30.)
+            .expect("a press on + opens its menu over a right click menu");
+        assert!(menu.from_add_button);
+        assert_eq!((menu.x, menu.y), (180., 30.));
     }
 
     #[test]

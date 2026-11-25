@@ -465,10 +465,7 @@ impl crate::TermWindow {
                 icon::NEW_FOLDER,
                 UIItemType::SidebarHeaderAction(MenuAction::NewFolder),
             ),
-            button(
-                icon::ADD,
-                UIItemType::SidebarHeaderAction(MenuAction::NewSession),
-            ),
+            button(icon::ADD, UIItemType::SidebarAddMenu),
         ];
         Element::new(font, ElementContent::Children(children))
             .display(DisplayType::Block)

@@ -212,6 +212,9 @@ pub enum UIItemType {
     /// A button on the session page's title row; does what the same entry
     /// in the menu over empty space does.
     SidebarHeaderAction(crate::termwindow::sidebar::MenuAction),
+    /// The `+` on the session page's title row: drops down the kinds of
+    /// session it can add.
+    SidebarAddMenu,
     /// The padding and separators of a pop-up menu: takes the click so that
     /// it doesn't land on whatever is under the menu, and does nothing.
     PopupBackground,
