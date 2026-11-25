@@ -894,8 +894,16 @@ impl TermWindow {
                 Default::default()
             }
         };
-        let physical_rows = size.rows as usize;
-        let physical_cols = size.cols as usize;
+        // A tab dropped outside every window opens this one where it was
+        // dropped; see tab_drag.rs.
+        let placement = tab_drag::take_new_window_placement(mux_window_id);
+        let (physical_rows, physical_cols) = match &placement {
+            // From a maximized window, the tab would open as big as that.
+            Some(placement) if placement.initial_size => {
+                (config.initial_rows as usize, config.initial_cols as usize)
+            }
+            _ => (size.rows as usize, size.cols as usize),
+        };
 
         let render_metrics = RenderMetrics::new(&fontconfig)?;
         log::trace!("using render_metrics {:#?}", render_metrics);
@@ -1179,6 +1187,7 @@ impl TermWindow {
         )
         .await?;
         tw.borrow_mut().window.replace(window.clone());
+        crate::tab_drag_os::remember_native_window(&window);
 
         Self::apply_icon(&window)?;
 
@@ -1231,6 +1240,18 @@ impl TermWindow {
                 myself.created(RenderContext::WebGpu(Rc::clone(&webgpu)))?;
             }
             myself.load_os_parameters();
+            if let Some(placement) = &placement {
+                // Moved before it shows: this goes into the same queue as
+                // the show, ahead of it.
+                let (x, y) = placement.client_origin(
+                    &window,
+                    (
+                        dimensions.pixel_width as i32,
+                        dimensions.pixel_height as i32,
+                    ),
+                );
+                window.set_window_position(ScreenPoint::new(x as isize, y as isize));
+            }
             window.show();
             myself.subscribe_to_pane_updates();
             myself.emit_window_event("window-config-reloaded", None);
@@ -1257,6 +1278,7 @@ impl TermWindow {
                 // the window is gone and we'll linger forever.
                 // <https://github.com/wezterm/wezterm/issues/3522>
                 self.clear_all_overlays();
+                crate::tab_drag_os::forget_native_window(window);
                 Ok(false)
             }
             WindowEvent::CloseRequested => {
