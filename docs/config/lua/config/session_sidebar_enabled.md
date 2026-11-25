@@ -121,6 +121,31 @@ machine as it is. Keep it private. Deleting an entry deletes its details too.
 Tabs opened from an ssh entry also get the
 [ssh status bar](ssh_status_bar_enabled.md).
 
+### Directory and command templates
+
+In the form of a session that isn't an ssh one, *浏览…* beside 目录 opens the
+system's folder dialog, starting at the folder already typed there, and puts
+the folder picked into the field. The button is only there on Windows.
+
+*模板 ▾* beside 命令 drops down the command templates: named commands, so that
+a long one need not be typed again for every session. Pointing at a template,
+or moving onto it with the arrow keys, shows its whole command beside the
+list; choosing it copies the command into the field, where it can still be
+changed. A session keeps its own copy: editing or deleting a template later
+leaves the sessions made from it alone. <kbd>Alt</kbd>+<kbd>↓</kbd> or
+<kbd>F4</kbd> in the field drops the list down too, and <kbd>Esc</kbd> folds
+it up without closing the form.
+
+Below the templates, *把当前命令存为模板…* saves what is in the field as a new
+template, asking only for its name, and *管理模板…* opens a list of them to add
+(<kbd>Insert</kbd>), edit (<kbd>Enter</kbd> or a double click) and delete
+(<kbd>Delete</kbd>). Names must be unique. Either way the session form comes
+back as it was left, with the list updated.
+
+The templates are kept in `command_templates.json` next to `sessions.json`,
+in the order they were added. A file that can't be parsed is preserved as
+`command_templates.json.bad` and the list starts empty.
+
 ### The file page
 
 The **文件** page browses the server that the active pane is connected to, over
