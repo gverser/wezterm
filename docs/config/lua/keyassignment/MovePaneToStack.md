@@ -41,8 +41,8 @@ config.keys = {
 return config
 ```
 
-You can also drag a tab onto the strip of another split; see
-[enable_pane_tab_bar](../config/enable_pane_tab_bar.md).
+You can also drag a tab onto the strip of another split, or into its middle;
+see [enable_pane_tab_bar](../config/enable_pane_tab_bar.md).
 
 See also:
 

@@ -34,17 +34,28 @@ sides must agree on how tall each pane is.
 |--------|--------|
 | Click a tab | Show that terminal and focus it |
 | Click the `×` on a tab, or middle click the tab | Close that terminal, asking first just as [CloseCurrentPane](../keyassignment/CloseCurrentPane.md) does |
-| Drag a tab along its strip | Reorder the stack. A line marks the gap the tab will go into, and the terminal moves when you release the button |
-| Drag a tab onto the strip of another split | Move that terminal into the other split's stack, in the gap the line marks, when you release the button. Releasing anywhere that is not a strip cancels the drag |
+| Drag a tab along its strip | Reorder the stack. A line marks the gap the tab will go into |
+| Drag a tab onto the strip of another split | Move that terminal into the other split's stack, in the gap the line marks |
+| Drag a tab near an edge of a split (within 30% of its width or height) | Move that terminal beside that split, on that side, taking half of its space |
+| Drag a tab into the middle of another split | Move that terminal to the end of that split's stack |
+| Drag a tab onto the window tab bar | Make that terminal a window tab of its own, in the gap the line marks. If it was the only terminal of its window tab, that window tab moves instead |
+| Drag a tab outside every wezterm window (Windows) | Open a new window with that terminal in it |
 | Double click empty space on a strip | Start a new terminal in that split's stack |
+
+A dragged strip tab always moves the one terminal it shows. The split it goes
+to can be in another window tab, or on Windows in another window of the same
+workspace. Nothing moves while the button is held down: the place the terminal
+would go is marked, and it moves when you release the button. Releasing where
+nothing is marked, or pressing `Esc`, cancels the drag. The rules shared with
+the tabs of the window tab bar, such as which drops are not offered, are under
+[Dragging tabs](enable_tab_bar.md#dragging-tabs).
 
 After a tab is closed or a new terminal is started, every press on a strip
 within the double click interval is ignored, so that a double click on a `×`
 closes one terminal rather than two. After a click on a tab, only a close that
 follows straight away is ignored: the click can re-lay out the strip (the
 unseen-output marker disappears) and slide another `×` under the pointer.
-Clicking another tab, or empty space, still works. Nothing is moved while the
-button is held down, and a drag only works within the window tab it started in.
+Clicking another tab, or empty space, still works.
 
 Moving the last terminal out of a split removes that split.
 

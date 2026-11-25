@@ -31,6 +31,10 @@ As features stabilize some brief notes about them will accumulate here.
   dark. Deleting a session that still has terminals running and closing a
   window that would take hidden sessions with it now ask in the same kind of
   form as every other confirmation; y and n answer them as before.
+* Pressing a tab on the tab bar no longer switches to it until the button is
+  released without dragging, and dragging a tab along the bar marks the gap
+  with a line and moves the tab on release instead of moving it while the
+  pointer goes. See [Dragging tabs](config/lua/config/enable_tab_bar.md#dragging-tabs).
 * DECRQCRA is now disabled by default to prevent silent screen scraping.
   Set `enable_checksum_rectangular_area = true` to re-enable it.
   Thanks to @jquast! #7701
@@ -105,6 +109,17 @@ As features stabilize some brief notes about them will accumulate here.
   [SpawnCommandInPaneStack](config/lua/keyassignment/SpawnCommandInPaneStack.md),
   [ActivatePaneStackRelative](config/lua/keyassignment/ActivatePaneStackRelative.md)
   and [MovePaneToStack](config/lua/keyassignment/MovePaneToStack.md).
+* Dragging tabs, after VS Code: drag a window tab, or a tab on the strip of a
+  split, near an edge of a split to put it beside that split, into the middle
+  of a split or onto its strip to add it to that split's stack, or back onto
+  the tab bar to make a strip tab a window tab of its own. A window tab moves
+  with all of its splits; a strip tab moves the one terminal it shows. That is
+  how two window tabs of a workspace come to be shown side by side. On Windows
+  a tab can also be dragged into another window of the same workspace, or out
+  of every window to open a new one under the pointer, and a translucent copy
+  of the tab follows the pointer. Nothing moves until the button is released;
+  `Esc` cancels. Requires a mux server of this version: the protocol version
+  went up. See [Dragging tabs](config/lua/config/enable_tab_bar.md#dragging-tabs).
 * SSH sessions in the session sidebar, after MobaXterm: *新建 SSH 会话* saves
   a host, port, user and password or key file, edited in a form; a double click
   connects, and the tabs opened from one entry share a connection. A password
