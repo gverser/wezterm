@@ -220,6 +220,15 @@ impl FormState {
         )
     }
 
+    /// Text field `i` as drawn in a box with `room` for its text, `width`
+    /// measuring drawn text: a value too long for it shows the part the
+    /// cursor is in (see [`FieldView::fit`]), so the box keeps its size.
+    pub fn view_in(&self, i: usize, room: f32, width: impl FnMut(&str) -> f32) -> FieldView {
+        let mut view = self.view(i);
+        view.fit(room, width);
+        view
+    }
+
     fn step_focus(&mut self, delta: isize) {
         let n = self.fields.len() as isize;
         if n == 0 {
@@ -447,6 +456,34 @@ fn enter_too_early(
     }
 }
 
+/// How many cells wide the form is drawn, and its labels and text boxes in
+/// it: what is left after the label leaves room for a button beside the box.
+struct Columns {
+    width: usize,
+    label: usize,
+    value: usize,
+}
+
+impl Columns {
+    fn of(state: &FormState, pixel_width: f32, cell_w: f32) -> Self {
+        let total = ((pixel_width / cell_w) as usize).saturating_sub(4);
+        let width = 60.min(total).max(20);
+        let label = state
+            .fields
+            .iter()
+            .map(|f| unicode_column_width(&f.label, None))
+            .max()
+            .unwrap_or(0)
+            + 2;
+        let value = width.saturating_sub(label + 10).max(8);
+        Self {
+            width,
+            label,
+            value,
+        }
+    }
+}
+
 type Validate = Box<dyn Fn(&FormState) -> Vec<(usize, String)>>;
 type Submit = Box<dyn Fn(&FormState, &mut TermWindow)>;
 type Change = Box<dyn Fn(&mut FormState)>;
@@ -607,13 +644,33 @@ impl FormModal {
         event: &::window::MouseEvent,
         term_window: &TermWindow,
     ) -> usize {
-        let view = self.state.borrow().view(i);
+        let state = self.state.borrow();
         let font = match term_window.fonts.default_font() {
             Ok(font) => font,
-            Err(_) => return view.len(),
+            Err(_) => return state.view(i).len(),
         };
+        let view = Self::field_view(&state, i, term_window, &font);
         let x = event.coords.x as f32 - item.x as f32;
         view.pos_at_x(x, |s| term_window.text_pixel_width(&font, s).unwrap_or(0.))
+    }
+
+    /// Text field `i` as it is drawn in its box, measured as drawn: a CJK
+    /// glyph from a fallback font need not be two cells wide.
+    fn field_view(
+        state: &FormState,
+        i: usize,
+        term_window: &TermWindow,
+        font: &std::rc::Rc<wezterm_font::LoadedFont>,
+    ) -> FieldView {
+        let cell_w = RenderMetrics::with_font_metrics(&font.metrics())
+            .cell_size
+            .width as f32;
+        let columns = Columns::of(state, term_window.dimensions.pixel_width as f32, cell_w);
+        let dpi = term_window.dimensions.dpi as f32;
+        let room = columns.value as f32 * cell_w - text_edit::cursor_width(dpi);
+        state.view_in(i, room, |s| {
+            term_window.text_pixel_width(font, s).unwrap_or(0.)
+        })
     }
 
     fn activate(&self, target: Target, term_window: &mut TermWindow) {
@@ -687,16 +744,11 @@ impl FormModal {
         };
 
         let dims = term_window.dimensions;
-        let total_cells = ((dims.pixel_width as f32 / cell_w) as usize).saturating_sub(4);
-        let width_cells = 60.min(total_cells).max(20);
-        let label_cells = state
-            .fields
-            .iter()
-            .map(|f| unicode_column_width(&f.label, None))
-            .max()
-            .unwrap_or(0)
-            + 2;
-        let value_cells = width_cells.saturating_sub(label_cells + 10).max(8);
+        let Columns {
+            width: width_cells,
+            label: label_cells,
+            value: value_cells,
+        } = Columns::of(&state, dims.pixel_width as f32, cell_w);
 
         let plain = |text: String| {
             Element::new(&font, ElementContent::Text(text)).colors(ElementColors {
@@ -785,7 +837,7 @@ impl FormModal {
                 }
                 FieldKind::Text | FieldKind::Password => {
                     let placeholder = state.placeholder_shown(i);
-                    let mut segments = state.view(i).segments();
+                    let mut segments = Self::field_view(&state, i, term_window, &font).segments();
                     if let Some(placeholder) = placeholder {
                         segments.push(text_edit::Segment::Text(placeholder.to_string()));
                     }
@@ -805,10 +857,14 @@ impl FormModal {
                         lin(palette::CARD_EDGE)
                     };
                     let runs = text_edit::segment_elements(&font, segments, dpi);
+                    // The text is cut to fit; the box holds its size even
+                    // if measuring it was a pixel out.
+                    let box_width = Some(Dimension::Cells(value_cells as f32));
                     let mut e = Element::new(&font, ElementContent::Children(runs))
                         .colors(c)
                         .border_corners(Some(rounded(radius - one)))
-                        .min_width(Some(Dimension::Cells(value_cells as f32)));
+                        .min_width(box_width)
+                        .max_width(box_width);
                     if field.enabled {
                         e = e.item_type(tag(Target::Field(i)));
                     }
@@ -983,9 +1039,7 @@ impl FormModal {
                 .ui_items()
                 .into_iter()
                 .find(|item| item.item_type == UIItemType::ModalItem(index))?;
-            // Measured as drawn: a CJK glyph from a fallback font need not
-            // be two cells wide.
-            let view = state.view(state.focus);
+            let view = Self::field_view(&state, state.focus, term_window, &font);
             let mut before = view.prefix(state.caret.pos);
             before.push_str(&view.composing);
             let x = term_window
@@ -1663,6 +1717,52 @@ mod test {
         let f = form();
         assert_eq!(f.value("名称"), "ab");
         assert_eq!(f.value("没有这个"), "");
+    }
+
+    #[test]
+    fn a_long_value_shows_the_part_with_the_cursor_and_keeps_to_its_box() {
+        let w = |s: &str| s.chars().count() as f32;
+        let path = format!("C:/Users/me/{}/id_ed25519", "很长的目录名".repeat(10));
+        let mut f = form();
+        f.focus_field(3);
+        f.insert(&path);
+        // Typed in: the end shows, with the cursor after it.
+        let view = f.view_in(3, 20., w);
+        assert!(w(&view.display()) <= 20., "{}", view.display());
+        assert!(view.display().starts_with('…'), "{}", view.display());
+        assert!(
+            view.display().ends_with("/id_ed25519"),
+            "{}",
+            view.display()
+        );
+        assert!(view.segments().contains(&Segment::Cursor(String::new())));
+        // Home: the start shows.
+        press(&mut f, KeyCode::Home, NONE);
+        let view = f.view_in(3, 20., w);
+        assert!(w(&view.display()) <= 20., "{}", view.display());
+        assert!(
+            view.display().starts_with("C:/Users/"),
+            "{}",
+            view.display()
+        );
+        assert!(view.segments().contains(&Segment::Cursor(String::new())));
+        // A field without the keyboard keeps to its box too.
+        f.focus_field(0);
+        assert!(w(&f.view_in(3, 20., w).display()) <= 20.);
+        // A short value shows whole.
+        assert_eq!(f.view_in(0, 20., w).display(), "ab");
+        assert_eq!(f.view_in(0, 20., w), f.view(0));
+    }
+
+    #[test]
+    fn a_long_password_keeps_to_its_box() {
+        let w = |s: &str| s.chars().count() as f32;
+        let mut f = form();
+        f.focus_field(1);
+        f.insert(&"x".repeat(100));
+        let view = f.view_in(1, 20., w);
+        assert!(w(&view.display()) <= 20., "{}", view.display());
+        assert!(!view.display().contains('x'), "{}", view.display());
     }
 
     #[test]

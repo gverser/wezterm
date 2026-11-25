@@ -433,31 +433,23 @@ impl FieldView {
     }
 
     /// Choose which part of the text shows when all of it is wider than
-    /// `room`: the end, as a path is read, unless the cursor is not in it;
-    /// then the start.
+    /// `room`: the end, as a path is read, while the cursor is in it; the
+    /// start while the cursor is in that; otherwise what leads up to the
+    /// cursor, as when typing there. The cursor always shows.
     pub fn fit(&mut self, room: f32, mut width: impl FnMut(&str) -> f32) {
         let len = self.len();
         self.window = 0..len;
         if len == 0 || width(&self.display()) <= room {
             return;
         }
-        // The least cut off the start that leaves it narrow enough.
-        let (mut lo, mut hi) = (1, len);
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            self.window = mid..len;
-            if width(&self.display()) <= room {
-                hi = mid;
-            } else {
-                lo = mid + 1;
+        let start = self.least_start(len, room, &mut width);
+        let pos = match self.caret {
+            Some(c) if c.pos < start => c.pos,
+            _ => {
+                self.window = start..len;
+                return;
             }
-        }
-        let start = lo;
-        let caret_shows = self.caret.map_or(true, |c| c.pos >= start);
-        if caret_shows {
-            self.window = start..len;
-            return;
-        }
+        };
         // The most of the start that fits.
         let (mut lo, mut hi) = (0, len - 1);
         while lo < hi {
@@ -469,8 +461,34 @@ impl FieldView {
                 hi = mid - 1;
             }
         }
-        self.window = 0..lo;
+        if pos <= lo {
+            self.window = 0..lo;
+            return;
+        }
+        let start = self.least_start(pos, room, &mut width);
+        self.window = start..pos;
     }
+
+    /// The least start of a window ending at `end` that fits in `room`;
+    /// `end` itself if none does.
+    fn least_start(&mut self, end: usize, room: f32, width: &mut impl FnMut(&str) -> f32) -> usize {
+        let (mut lo, mut hi) = (0, end);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            self.window = mid..end;
+            if width(&self.display()) <= room {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    }
+}
+
+/// How wide the cursor line is drawn: the room it takes beside the text.
+pub fn cursor_width(dpi: f32) -> f32 {
+    px(dpi, 1.5).round().max(1.)
 }
 
 /// The runs of a field as elements, to go inside the element that draws the
@@ -502,7 +520,7 @@ pub fn segment_elements(font: &Rc<LoadedFont>, segments: Vec<Segment>, dpi: f32)
                 // An empty run is a line high; its left border is the
                 // cursor. (A right border would be drawn as wide as the
                 // left one, which is none.)
-                let width = px(dpi, 1.5).round().max(1.);
+                let width = cursor_width(dpi);
                 runs.push(
                     plain("")
                         .border(BoxDimension {
@@ -841,6 +859,32 @@ mod test {
         assert_eq!(view.window, 0..9);
         assert_eq!(view.display(), "/home/use…");
         assert_eq!(view.pos_at_x(9.5, w), 9, "the ellipsis is past the end");
+    }
+
+    #[test]
+    fn a_long_text_keeps_the_cursor_in_sight_between_its_ends() {
+        let text = "abcdefghijklmnopqrstuvwxyz0123";
+        let w = |s: &str| s.chars().count() as f32;
+        // Neither the end (21..30) nor the start (0..9) has char 15 in it:
+        // what shows is what leads up to the cursor, as when typing there.
+        let mut view = FieldView::new(text, Some(Caret::at(15)), "");
+        view.fit(10., w);
+        assert_eq!(view.window, 7..15);
+        assert_eq!(view.display(), "…hijklmno…");
+        assert!(view.segments().contains(&Segment::Cursor(String::new())));
+        // What is being composed there shows too.
+        let mut view = FieldView::new(text, Some(Caret::at(15)), "拼");
+        view.fit(10., w);
+        assert_eq!(view.window, 8..15);
+        assert_eq!(view.display(), "…ijklmno拼…");
+    }
+
+    #[test]
+    fn a_long_text_shows_its_start_while_the_cursor_is_at_the_edge_of_it() {
+        let mut view = FieldView::new("abcdefghijklmnopqrstuvwxyz0123", Some(Caret::at(9)), "");
+        view.fit(10., |s| s.chars().count() as f32);
+        assert_eq!(view.window, 0..9);
+        assert!(view.segments().contains(&Segment::Cursor(String::new())));
     }
 
     #[test]
