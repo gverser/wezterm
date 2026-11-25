@@ -1,14 +1,18 @@
 //! The forms the sidebar shows: editing an ssh session, editing a local
-//! session, and confirming something.
+//! session, editing the command templates the local one offers, and
+//! confirming something.
 //!
 //! These only build and read `FormState`s, so that the field rules can be
 //! tested without a window; `termwindow::sidebar` puts them on screen.
 
 use crate::sessions::ssh::{SshAuth, SshHost};
 use crate::sessions::SessionSpawn;
-use crate::termwindow::form::{Field, FormButton, FormState};
+use crate::termwindow::form::{DropAction, Dropdown, Field, FormButton, FormState};
+use crate::termwindow::list_modal::{ListAction, ListRow, ListState};
 use config::keyassignment::SpawnTabDomain;
 use std::path::PathBuf;
+use wezterm_sessions::{CommandTemplate, CommandTemplates, TemplateError};
+use wezterm_term::KeyCode;
 
 pub const SSH_FIELDS: [&str; 7] = [
     "名称",
@@ -154,15 +158,36 @@ fn domain_to_string(domain: &SpawnTabDomain) -> String {
     }
 }
 
+/// The command field's dropdown actions, by index.
+pub const SAVE_AS_TEMPLATE: usize = 0;
+pub const MANAGE_TEMPLATES: usize = 1;
+
+/// The templates as a dropdown's picks: listed by name, giving the command.
+pub fn template_picks(templates: &CommandTemplates) -> Vec<(String, String)> {
+    templates
+        .templates
+        .iter()
+        .map(|t| (t.name.clone(), t.command.clone()))
+        .collect()
+}
+
 /// The form for a local session; `new` when it is to be created on saving.
-pub fn local_form(new: bool, name: &str, spawn: &SessionSpawn) -> FormState {
+/// Its command can be filled in from `templates`; `can_browse` when there
+/// is a folder dialog to fill the directory in from.
+pub fn local_form(
+    new: bool,
+    name: &str,
+    spawn: &SessionSpawn,
+    templates: &CommandTemplates,
+    can_browse: bool,
+) -> FormState {
     let title = if new { "新建会话" } else { "编辑会话" };
     let command = spawn
         .args
         .as_ref()
         .and_then(|args| shlex::try_join(args.iter().map(|s| s.as_str())).ok())
         .unwrap_or_default();
-    FormState::new(
+    let mut state = FormState::new(
         title,
         vec![
             Field::text("名称", name),
@@ -175,18 +200,40 @@ pub fn local_form(new: bool, name: &str, spawn: &SessionSpawn) -> FormState {
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_default(),
             ),
-            Field::text("命令", &command),
+            Field::text("命令", &command).with_dropdown(Dropdown {
+                button: "模板 ▾".to_string(),
+                picks: template_picks(templates),
+                empty: "还没有模板".to_string(),
+                actions: vec![
+                    DropAction::new("把当前命令存为模板…", true),
+                    DropAction::new("管理模板…", false),
+                ],
+            }),
         ],
         vec![
             FormButton::Primary("保存".to_string()),
             FormButton::Cancel("取消".to_string()),
         ],
-    )
+    );
+    if can_browse {
+        if let Some(dir) = state.index_of("目录") {
+            state
+                .buttons
+                .push(FormButton::Extra("浏览…".to_string(), dir));
+        }
+    }
+    state
+}
+
+/// Whether a command that isn't blank splits into a program and its
+/// arguments.
+fn command_parses(command: &str) -> bool {
+    shlex::split(command).map_or(false, |a| !a.is_empty())
 }
 
 pub fn validate_local_form(state: &FormState) -> Vec<(usize, String)> {
     let command = state.value("命令").trim();
-    if !command.is_empty() && shlex::split(command).map_or(true, |a| a.is_empty()) {
+    if !command.is_empty() && !command_parses(command) {
         return vec![(state.index_of("命令").unwrap(), "命令无法解析".to_string())];
     }
     vec![]
@@ -217,6 +264,96 @@ pub fn local_form_values(state: &FormState, old: &SessionSpawn) -> (String, Sess
             env: old.env.clone(),
         },
     )
+}
+
+/// The form for a command template: a new one when `new`.
+pub fn template_form(new: bool, name: &str, command: &str) -> FormState {
+    let title = if new {
+        "新建命令模板"
+    } else {
+        "编辑命令模板"
+    };
+    FormState::new(
+        title,
+        vec![Field::text("名称", name), Field::text("命令", command)],
+        vec![
+            FormButton::Primary("保存".to_string()),
+            FormButton::Cancel("取消".to_string()),
+        ],
+    )
+}
+
+/// What is wrong with the template form, by field, as saved among
+/// `templates` in place of the one called `replacing` (None: a new one).
+pub fn validate_template_form(
+    state: &FormState,
+    templates: &CommandTemplates,
+    replacing: Option<&str>,
+) -> Vec<(usize, String)> {
+    let name = state.index_of("名称").unwrap_or(0);
+    let command = state.index_of("命令").unwrap_or(1);
+    let mut errors: Vec<(usize, String)> = templates
+        .check(state.value("名称"), state.value("命令"), replacing)
+        .into_iter()
+        .map(|err| match err {
+            TemplateError::EmptyName => (name, "名称不能为空".to_string()),
+            TemplateError::DuplicateName => (name, "已有同名模板".to_string()),
+            TemplateError::EmptyCommand => (command, "命令不能为空".to_string()),
+        })
+        .collect();
+    let text = state.value("命令").trim();
+    if !text.is_empty() && !command_parses(text) {
+        errors.push((command, "命令无法解析".to_string()));
+    }
+    errors
+}
+
+/// The template the form describes. Call after validating.
+pub fn template_form_values(state: &FormState) -> CommandTemplate {
+    CommandTemplate {
+        name: state.value("名称").trim().to_string(),
+        command: state.value("命令").trim().to_string(),
+    }
+}
+
+/// The template list's actions, by index.
+pub const LIST_NEW: usize = 0;
+pub const LIST_EDIT: usize = 1;
+pub const LIST_DELETE: usize = 2;
+
+/// The dialog the templates are managed in, with row `selected` selected.
+pub fn template_list(templates: &CommandTemplates, selected: Option<usize>) -> ListState {
+    let rows = templates
+        .templates
+        .iter()
+        .map(|t| ListRow {
+            label: t.name.clone(),
+            detail: t.command.clone(),
+        })
+        .collect();
+    let mut list = ListState::new(
+        "命令模板",
+        rows,
+        selected,
+        "还没有模板，点「新建」添加",
+        vec![
+            ListAction::new("新建", false, Some(KeyCode::Insert)),
+            ListAction::new("编辑", true, Some(KeyCode::Enter)),
+            ListAction::new("删除", true, Some(KeyCode::Delete)),
+        ],
+    );
+    list.hint = "↑↓ 选择　Enter 编辑　Delete 删除　Insert 新建　Esc 关闭".to_string();
+    list
+}
+
+/// Asked before a template is deleted.
+pub fn delete_template_form(name: &str) -> FormState {
+    let mut state = danger_confirm_form("删除命令模板", "", "删除");
+    state.message = vec![
+        format!("删除模板「{name}」吗？"),
+        "用它建好的会话不受影响。".to_string(),
+    ];
+    state
 }
 
 /// Asked before a session that still has terminals running under it is
@@ -407,7 +544,7 @@ mod test {
                 .into_iter()
                 .collect(),
         };
-        let mut state = local_form(false, "casb", &old);
+        let mut state = local_form(false, "casb", &old, &CommandTemplates::default(), true);
         assert_eq!(state.value("域"), "main");
         assert_eq!(state.value("目录"), "D:/work");
         assert_eq!(state.value("命令"), "bash");
@@ -429,13 +566,26 @@ mod test {
     #[test]
     fn a_local_form_is_titled_for_what_it_does() {
         let spawn = SessionSpawn::default();
-        assert_eq!(local_form(true, "新建会话", &spawn).title, "新建会话");
-        assert_eq!(local_form(false, "casb", &spawn).title, "编辑会话");
+        let none = CommandTemplates::default();
+        assert_eq!(
+            local_form(true, "新建会话", &spawn, &none, true).title,
+            "新建会话"
+        );
+        assert_eq!(
+            local_form(false, "casb", &spawn, &none, true).title,
+            "编辑会话"
+        );
     }
 
     #[test]
     fn unparsable_command_is_rejected() {
-        let mut state = local_form(false, "x", &SessionSpawn::default());
+        let mut state = local_form(
+            false,
+            "x",
+            &SessionSpawn::default(),
+            &CommandTemplates::default(),
+            true,
+        );
         set(&mut state, "命令", "echo \"unterminated");
         assert_eq!(
             validate_local_form(&state),
@@ -487,5 +637,190 @@ mod test {
                 FormButton::Cancel("取消".to_string())
             ]
         );
+    }
+
+    fn templates() -> CommandTemplates {
+        CommandTemplates {
+            templates: vec![
+                CommandTemplate {
+                    name: "跳板机".to_string(),
+                    command: "ssh -J root@jump root@10.1.1.201".to_string(),
+                },
+                CommandTemplate {
+                    name: "日志".to_string(),
+                    command: "tail -F /opt/casb/logs/app.log".to_string(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn the_command_can_be_picked_from_the_templates() {
+        let state = local_form(
+            true,
+            "新建会话",
+            &SessionSpawn::default(),
+            &templates(),
+            true,
+        );
+        let field = &state.fields[state.index_of("命令").unwrap()];
+        let dropdown = field.dropdown.as_ref().expect("a dropdown");
+        assert_eq!(dropdown.button, "模板 ▾");
+        assert_eq!(
+            dropdown.picks,
+            vec![
+                (
+                    "跳板机".to_string(),
+                    "ssh -J root@jump root@10.1.1.201".to_string()
+                ),
+                (
+                    "日志".to_string(),
+                    "tail -F /opt/casb/logs/app.log".to_string()
+                ),
+            ]
+        );
+        assert_eq!(dropdown.empty, "还没有模板");
+        assert_eq!(
+            dropdown.actions[SAVE_AS_TEMPLATE],
+            DropAction::new("把当前命令存为模板…", true)
+        );
+        assert_eq!(
+            dropdown.actions[MANAGE_TEMPLATES],
+            DropAction::new("管理模板…", false)
+        );
+        assert_eq!(template_picks(&templates()), dropdown.picks);
+    }
+
+    #[test]
+    fn the_directory_has_a_browse_button_when_there_is_a_folder_dialog() {
+        let spawn = SessionSpawn::default();
+        let state = local_form(true, "新建会话", &spawn, &templates(), true);
+        let dir = state.index_of("目录").unwrap();
+        assert!(
+            state
+                .buttons
+                .contains(&FormButton::Extra("浏览…".to_string(), dir)),
+            "{:?}",
+            state.buttons
+        );
+        let state = local_form(true, "新建会话", &spawn, &templates(), false);
+        assert!(!state
+            .buttons
+            .iter()
+            .any(|b| matches!(b, FormButton::Extra(..))));
+    }
+
+    #[test]
+    fn a_template_form_is_titled_for_what_it_does() {
+        let state = template_form(true, "", "ls -la");
+        assert_eq!(state.title, "新建命令模板");
+        assert_eq!(state.value("名称"), "");
+        assert_eq!(state.value("命令"), "ls -la");
+        assert_eq!(state.focus, state.index_of("名称").unwrap());
+        let state = template_form(false, "日志", "tail -F a.log");
+        assert_eq!(state.title, "编辑命令模板");
+        assert_eq!(state.value("名称"), "日志");
+        assert_eq!(state.value("命令"), "tail -F a.log");
+        assert_eq!(
+            state.buttons,
+            vec![
+                FormButton::Primary("保存".to_string()),
+                FormButton::Cancel("取消".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_template_needs_a_name_and_a_command() {
+        let state = template_form(true, " ", "");
+        let name = state.index_of("名称").unwrap();
+        let command = state.index_of("命令").unwrap();
+        assert_eq!(
+            validate_template_form(&state, &templates(), None),
+            vec![
+                (name, "名称不能为空".to_string()),
+                (command, "命令不能为空".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_template_name_must_be_its_own() {
+        let state = template_form(true, "日志", "ls");
+        let name = state.index_of("名称").unwrap();
+        assert_eq!(
+            validate_template_form(&state, &templates(), None),
+            vec![(name, "已有同名模板".to_string())]
+        );
+        // Editing 日志 keeps its name.
+        assert!(validate_template_form(&state, &templates(), Some("日志")).is_empty());
+    }
+
+    #[test]
+    fn a_template_command_must_parse() {
+        let state = template_form(true, "坏", "echo \"unterminated");
+        assert_eq!(
+            validate_template_form(&state, &templates(), None),
+            vec![(state.index_of("命令").unwrap(), "命令无法解析".to_string())]
+        );
+    }
+
+    #[test]
+    fn template_form_values_are_trimmed() {
+        let state = template_form(true, " 新 ", "  ls -la ");
+        assert_eq!(
+            template_form_values(&state),
+            CommandTemplate {
+                name: "新".to_string(),
+                command: "ls -la".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn the_template_list_shows_names_and_commands() {
+        let list = template_list(&templates(), Some(1));
+        assert_eq!(list.title, "命令模板");
+        assert_eq!(
+            list.rows[0],
+            ListRow {
+                label: "跳板机".to_string(),
+                detail: "ssh -J root@jump root@10.1.1.201".to_string(),
+            }
+        );
+        assert_eq!(list.selected, Some(1));
+        assert_eq!(list.empty, "还没有模板，点「新建」添加");
+        assert_eq!(
+            list.actions[LIST_NEW],
+            ListAction::new("新建", false, Some(KeyCode::Insert))
+        );
+        assert_eq!(
+            list.actions[LIST_EDIT],
+            ListAction::new("编辑", true, Some(KeyCode::Enter))
+        );
+        assert_eq!(
+            list.actions[LIST_DELETE],
+            ListAction::new("删除", true, Some(KeyCode::Delete))
+        );
+        assert_eq!(list.close, "关闭");
+        assert_eq!(
+            list.hint,
+            "↑↓ 选择　Enter 编辑　Delete 删除　Insert 新建　Esc 关闭"
+        );
+    }
+
+    #[test]
+    fn deleting_a_template_asks_in_red() {
+        let state = delete_template_form("日志");
+        assert!(state.danger);
+        assert_eq!(state.title, "删除命令模板");
+        assert_eq!(
+            state.message,
+            vec![
+                "删除模板「日志」吗？".to_string(),
+                "用它建好的会话不受影响。".to_string(),
+            ]
+        );
+        assert_eq!(state.buttons[0], FormButton::Primary("删除".to_string()));
     }
 }

@@ -21,6 +21,8 @@ pub struct Field {
     pub enabled: bool,
     /// Shown dimmed while the field is empty, saying what empty means.
     pub placeholder: String,
+    /// A list of values a text field can drop down from a button beside it.
+    pub dropdown: Option<Dropdown>,
 }
 
 impl Field {
@@ -31,7 +33,13 @@ impl Field {
             value: value.to_string(),
             enabled: true,
             placeholder: String::new(),
+            dropdown: None,
         }
+    }
+
+    pub fn with_dropdown(mut self, dropdown: Dropdown) -> Self {
+        self.dropdown = Some(dropdown);
+        self
     }
 
     pub fn with_placeholder(mut self, placeholder: &str) -> Self {
@@ -56,6 +64,70 @@ impl Field {
     fn is_editable_text(&self) -> bool {
         self.enabled && !matches!(self.kind, FieldKind::Choice(_))
     }
+}
+
+/// What a text field can drop down: values to pick from, listed by name,
+/// and below them actions that do something else. Opened by a button beside
+/// the field, or Alt+↓ / F4 in it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Dropdown {
+    /// The button's label, e.g. "模板 ▾".
+    pub button: String,
+    /// (name, value): the name is listed; picking it puts the value in the
+    /// field.
+    pub picks: Vec<(String, String)>,
+    /// Listed, dimmed, in place of the picks while there are none.
+    pub empty: String,
+    pub actions: Vec<DropAction>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DropAction {
+    pub label: String,
+    /// Only offered while the field has something other than blanks in it.
+    pub needs_value: bool,
+}
+
+impl DropAction {
+    pub fn new(label: &str, needs_value: bool) -> Self {
+        Self {
+            label: label.to_string(),
+            needs_value,
+        }
+    }
+}
+
+/// A row of a dropped down list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropRow {
+    Pick(usize),
+    /// The line saying there is nothing to pick.
+    Empty,
+    Action(usize),
+}
+
+/// The list a field has dropped down, and the row the pointer or the arrow
+/// keys are on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenDropdown {
+    pub field: usize,
+    pub highlight: Option<DropRow>,
+}
+
+/// What choosing a row did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dropped {
+    /// The field took a pick's value.
+    Picked,
+    /// Action `n` of the field's dropdown is to be carried out.
+    Action(usize),
+}
+
+/// What a key did to a dropdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropKey {
+    Used,
+    Dropped(Dropped),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -85,6 +157,8 @@ pub struct FormState {
     pub errors: Vec<(usize, String)>,
     /// The primary button deletes something: drawn in the danger colour.
     pub danger: bool,
+    /// The list a field has dropped down, if any.
+    pub open: Option<OpenDropdown>,
 }
 
 impl FormState {
@@ -100,6 +174,7 @@ impl FormState {
             reveal_password: false,
             errors: vec![],
             danger: false,
+            open: None,
         };
         if let Some(first) = state.fields.iter().position(|f| f.enabled) {
             state.focus_field(first);
@@ -122,12 +197,28 @@ impl FormState {
     }
 
     /// The line of keys under the buttons.
-    pub fn key_hint(&self) -> &'static str {
+    pub fn key_hint(&self) -> String {
         if self.fields.is_empty() {
-            "Y 确定　N 取消　Enter 确定　Esc 取消"
-        } else {
-            "Tab 切换　Enter 确定　Esc 取消"
+            return "Y 确定　N 取消　Enter 确定　Esc 取消".to_string();
         }
+        if self.open.is_some() {
+            return "↑↓ 选择　Enter 选定　Esc 收起".to_string();
+        }
+        match self.focused_dropdown() {
+            Some(dropdown) => format!(
+                "Tab 切换　Alt+↓ {}　Enter 确定　Esc 取消",
+                dropdown.button.trim_end_matches('▾').trim()
+            ),
+            None => "Tab 切换　Enter 确定　Esc 取消".to_string(),
+        }
+    }
+
+    /// The dropdown of the focused field, if it has one and can be edited.
+    fn focused_dropdown(&self) -> Option<&Dropdown> {
+        self.fields
+            .get(self.focus)
+            .filter(|f| f.enabled)
+            .and_then(|f| f.dropdown.as_ref())
     }
 
     /// The value of the field with this label, or "" if there is none.
@@ -256,6 +347,10 @@ impl FormState {
     /// fields can't be focused.
     pub fn focus_field(&mut self, i: usize) {
         if self.fields.get(i).map(|f| f.enabled).unwrap_or(false) {
+            // A list dropped down from another field folds up.
+            if self.open.map_or(false, |o| o.field != i) {
+                self.open = None;
+            }
             self.focus = i;
             self.caret = Caret::at_end(&self.fields[i].value);
             self.composing = None;
@@ -330,6 +425,205 @@ impl FormState {
         }
     }
 
+    /// The rows field `i` drops down, each with whether it can be chosen.
+    pub fn dropdown_rows(&self, i: usize) -> Vec<(DropRow, bool)> {
+        let Some(field) = self.fields.get(i) else {
+            return vec![];
+        };
+        let Some(dropdown) = &field.dropdown else {
+            return vec![];
+        };
+        let mut rows: Vec<(DropRow, bool)> = if dropdown.picks.is_empty() {
+            vec![(DropRow::Empty, false)]
+        } else {
+            (0..dropdown.picks.len())
+                .map(|n| (DropRow::Pick(n), true))
+                .collect()
+        };
+        let has_value = !field.value.trim().is_empty();
+        rows.extend(
+            dropdown
+                .actions
+                .iter()
+                .enumerate()
+                .map(|(n, action)| (DropRow::Action(n), has_value || !action.needs_value)),
+        );
+        rows
+    }
+
+    /// Drop down field `i`'s list, focusing the field.
+    pub fn open_dropdown(&mut self, i: usize) {
+        let usable = self
+            .fields
+            .get(i)
+            .map_or(false, |f| f.enabled && f.dropdown.is_some());
+        if usable {
+            if self.focus != i {
+                self.focus_field(i);
+            }
+            self.open = Some(OpenDropdown {
+                field: i,
+                highlight: None,
+            });
+        }
+    }
+
+    pub fn close_dropdown(&mut self) {
+        self.open = None;
+    }
+
+    pub fn toggle_dropdown(&mut self, i: usize) {
+        if self.open.map_or(false, |o| o.field == i) {
+            self.close_dropdown();
+        } else {
+            self.open_dropdown(i);
+        }
+    }
+
+    /// Move the highlight to the next (`delta > 0`) or previous row that
+    /// can be chosen, wrapping around.
+    pub fn dropdown_step(&mut self, delta: isize) {
+        let Some(open) = self.open else {
+            return;
+        };
+        let usable: Vec<DropRow> = self
+            .dropdown_rows(open.field)
+            .into_iter()
+            .filter(|(_, enabled)| *enabled)
+            .map(|(row, _)| row)
+            .collect();
+        if usable.is_empty() {
+            return;
+        }
+        let n = usable.len() as isize;
+        let next = match open
+            .highlight
+            .and_then(|h| usable.iter().position(|r| *r == h))
+        {
+            Some(at) => (at as isize + delta.signum()).rem_euclid(n),
+            None if delta >= 0 => 0,
+            None => n - 1,
+        };
+        self.open = Some(OpenDropdown {
+            highlight: Some(usable[next as usize]),
+            ..open
+        });
+    }
+
+    fn can_choose(&self, row: DropRow) -> bool {
+        self.open.map_or(false, |open| {
+            self.dropdown_rows(open.field).contains(&(row, true))
+        })
+    }
+
+    /// The pointer is over `row`: highlight it, if it can be chosen.
+    /// Returns whether that changed anything.
+    pub fn dropdown_hover(&mut self, row: DropRow) -> bool {
+        match self.open {
+            Some(open) if open.highlight != Some(row) && self.can_choose(row) => {
+                self.open = Some(OpenDropdown {
+                    highlight: Some(row),
+                    ..open
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Choose `row` of the open list. None when it can't be chosen.
+    pub fn dropdown_choose(&mut self, row: DropRow) -> Option<Dropped> {
+        let open = self.open?;
+        if !self.can_choose(row) {
+            return None;
+        }
+        self.close_dropdown();
+        match row {
+            DropRow::Pick(n) => {
+                let value = self.fields[open.field].dropdown.as_ref()?.picks[n]
+                    .1
+                    .clone();
+                self.fields[open.field].value = value;
+                self.focus_field(open.field);
+                self.errors.retain(|(i, _)| *i != open.field);
+                Some(Dropped::Picked)
+            }
+            DropRow::Action(n) => Some(Dropped::Action(n)),
+            DropRow::Empty => None,
+        }
+    }
+
+    /// The value of the highlighted pick, shown beside the list.
+    pub fn highlighted_value(&self) -> Option<&str> {
+        let open = self.open?;
+        let DropRow::Pick(n) = open.highlight? else {
+            return None;
+        };
+        let dropdown = self.fields.get(open.field)?.dropdown.as_ref()?;
+        dropdown.picks.get(n).map(|(_, value)| value.as_str())
+    }
+
+    /// Replace field `i`'s picks, e.g. after the templates were edited.
+    pub fn set_picks(&mut self, i: usize, picks: Vec<(String, String)>) {
+        if let Some(dropdown) = self.fields.get_mut(i).and_then(|f| f.dropdown.as_mut()) {
+            dropdown.picks = picks;
+        }
+        if let Some(open) = self.open.as_mut().filter(|o| o.field == i) {
+            open.highlight = None;
+        }
+    }
+
+    /// A key while a list is dropped down, or one that drops it down: None
+    /// when the key is not for the list, which is then closed and the key
+    /// left to the form.
+    pub fn dropdown_key(&mut self, key: &KeyCode, mods: KeyModifiers) -> Option<DropKey> {
+        let toggles = matches!(
+            (key, mods),
+            (KeyCode::DownArrow | KeyCode::UpArrow, KeyModifiers::ALT)
+                | (KeyCode::Function(4), KeyModifiers::NONE)
+        );
+        let Some(open) = self.open else {
+            if !toggles || self.focused_dropdown().is_none() {
+                return None;
+            }
+            let focus = self.focus;
+            self.open_dropdown(focus);
+            // On the pick the field already holds, or else the first row.
+            let value = self.fields[focus].value.clone();
+            let current = self.fields[focus]
+                .dropdown
+                .as_ref()
+                .and_then(|d| d.picks.iter().position(|(_, v)| *v == value));
+            match current {
+                Some(n) => {
+                    self.dropdown_hover(DropRow::Pick(n));
+                }
+                None => self.dropdown_step(1),
+            }
+            return Some(DropKey::Used);
+        };
+        match (key, mods) {
+            _ if toggles => self.close_dropdown(),
+            (KeyCode::DownArrow, KeyModifiers::NONE) => self.dropdown_step(1),
+            (KeyCode::UpArrow, KeyModifiers::NONE) => self.dropdown_step(-1),
+            (KeyCode::Escape, _) => self.close_dropdown(),
+            (KeyCode::Enter, KeyModifiers::NONE) => {
+                return match open.highlight.and_then(|row| self.dropdown_choose(row)) {
+                    Some(dropped) => Some(DropKey::Dropped(dropped)),
+                    None => {
+                        self.close_dropdown();
+                        Some(DropKey::Used)
+                    }
+                };
+            }
+            _ => {
+                self.close_dropdown();
+                return None;
+            }
+        }
+        Some(DropKey::Used)
+    }
+
     pub fn error_for(&self, i: usize) -> Option<&str> {
         self.errors
             .iter()
@@ -360,6 +654,13 @@ enum Target {
     Choice(usize, String),
     Button(usize),
     Reveal,
+    /// The button beside field n that drops its list down.
+    DropButton(usize),
+    DropRow(DropRow),
+    /// The dropped down list around its rows: a click there keeps it open.
+    DropBackground,
+    /// The rest of the card: a click there folds a dropped down list up.
+    Card,
 }
 
 /// How long a form that pops up by itself ignores Enter, y and n.
@@ -456,6 +757,140 @@ fn enter_too_early(
     }
 }
 
+/// The layer a dialog card is drawn in; what drops down from it goes above.
+pub(crate) const CARD_ZINDEX: i8 = 100;
+
+/// How a dialog's button along the bottom of its card is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ButtonKind {
+    /// The button that does what the dialog is for; red when `true`, as it
+    /// deletes something.
+    Primary(bool),
+    Plain,
+}
+
+/// A button along the bottom of a dialog card. One that is off is dimmed
+/// and doesn't light up under the pointer.
+pub(crate) fn dialog_button(
+    font: &std::rc::Rc<wezterm_font::LoadedFont>,
+    dpi: f32,
+    label: &str,
+    kind: ButtonKind,
+    enabled: bool,
+) -> Element {
+    use crate::termwindow::theme::{fill, lin, px, rounded};
+    let text = lin(palette::TEXT);
+    let white = lin(palette::WHITE);
+    let (colors, hover) = match kind {
+        _ if !enabled => (fill(lin(palette::PILL), lin(palette::TEXT_FAINT)), None),
+        ButtonKind::Primary(danger) => {
+            let (normal, hover) = button_fills(danger);
+            (fill(lin(normal), white), Some(fill(lin(hover), white)))
+        }
+        ButtonKind::Plain => (
+            fill(lin(palette::PILL), text),
+            Some(fill(lin(palette::CARD_EDGE), text)),
+        ),
+    };
+    Element::new(font, ElementContent::Text(format!("  {label}  ")))
+        .border_corners(Some(rounded(px(dpi, 6.))))
+        .colors(colors)
+        .hover_colors(hover)
+        .margin(BoxDimension {
+            left: Dimension::Cells(0.),
+            right: Dimension::Cells(2.),
+            top: Dimension::Cells(0.),
+            bottom: Dimension::Cells(0.),
+        })
+}
+
+/// `rows` laid out as a dialog card `width` pixels wide, centred across the
+/// window a little below its top, the card itself tagged `item`.
+pub(crate) fn layout_card(
+    term_window: &TermWindow,
+    font: &std::rc::Rc<wezterm_font::LoadedFont>,
+    metrics: &RenderMetrics,
+    rows: Vec<Element>,
+    width: f32,
+    item: UIItemType,
+) -> anyhow::Result<ComputedElement> {
+    use crate::termwindow::theme::{fill, lin, px, rounded};
+    let dims = term_window.dimensions;
+    let dpi = dims.dpi as f32;
+    let one = px(dpi, 1.).max(1.).floor();
+    let text = lin(palette::TEXT);
+    let inner = Element::new(font, ElementContent::Children(rows))
+        .colors(fill(lin(palette::RAISED), text))
+        .padding(BoxDimension {
+            left: Dimension::Cells(1.),
+            right: Dimension::Cells(1.),
+            top: Dimension::Cells(0.5),
+            bottom: Dimension::Cells(0.5),
+        })
+        .border_corners(Some(rounded(px(dpi, 7.))))
+        .min_width(Some(Dimension::Pixels(width - one * 2.)));
+    let element = Element::new(font, ElementContent::Children(vec![inner]))
+        .colors(fill(lin(palette::CARD_EDGE), text))
+        .padding(BoxDimension::new(Dimension::Pixels(one)))
+        .border_corners(Some(rounded(px(dpi, 8.))))
+        .min_width(Some(Dimension::Pixels(width)))
+        .item_type(item);
+
+    let border = term_window.get_os_border();
+    let top_bar_height = if term_window.show_tab_bar && !term_window.config.tab_bar_at_bottom {
+        term_window.tab_bar_pixel_height().unwrap_or(0.)
+    } else {
+        0.
+    };
+    let top_pixel_y =
+        top_bar_height + border.top.get() as f32 + 2. * metrics.cell_size.height as f32;
+    let x = ((dims.pixel_width as f32 - width) / 2.).max(0.);
+
+    term_window.compute_element(
+        &LayoutContext {
+            height: DimensionContext {
+                dpi,
+                pixel_max: dims.pixel_height as f32,
+                pixel_cell: metrics.cell_size.height as f32,
+            },
+            width: DimensionContext {
+                dpi,
+                pixel_max: dims.pixel_width as f32,
+                pixel_cell: metrics.cell_size.width as f32,
+            },
+            bounds: euclid::rect(
+                x,
+                top_pixel_y,
+                width,
+                (dims.pixel_height as f32 - top_pixel_y).max(0.),
+            ),
+            metrics,
+            gl_state: term_window.render_state.as_ref().unwrap(),
+            zindex: CARD_ZINDEX,
+        },
+        &element,
+    )
+}
+
+/// `text` cut into lines of at most `cells` cells, for showing a long value
+/// in a box of that width. Never empty.
+fn wrap_cells(text: &str, cells: usize) -> Vec<String> {
+    let mut lines = vec![];
+    let mut line = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let w = unicode_column_width(c.encode_utf8(&mut [0; 4]), None);
+        if used + w > cells && !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+            used = 0;
+        }
+        line.push(c);
+        used += w;
+    }
+    lines.push(line);
+    lines
+}
+
 /// How many cells wide the form is drawn, and its labels and text boxes in
 /// it: what is left after the label leaves room for a button beside the box.
 struct Columns {
@@ -488,6 +923,7 @@ type Validate = Box<dyn Fn(&FormState) -> Vec<(usize, String)>>;
 type Submit = Box<dyn Fn(&FormState, &mut TermWindow)>;
 type Change = Box<dyn Fn(&mut FormState)>;
 type Extra = Box<dyn Fn(usize, &mut TermWindow)>;
+type DropActionFn = Box<dyn Fn(usize, usize, &FormState, &mut TermWindow)>;
 
 pub struct FormModal {
     state: RefCell<FormState>,
@@ -500,6 +936,7 @@ pub struct FormModal {
     on_submit: Submit,
     on_change: Change,
     on_extra: Extra,
+    on_drop_action: DropActionFn,
     on_cancel: Box<dyn Fn(&mut TermWindow)>,
     enter_guard: Option<(std::time::Instant, std::time::Duration)>,
 }
@@ -516,6 +953,7 @@ impl FormModal {
             on_submit: Box::new(|_, _| {}),
             on_change: Box::new(|_| {}),
             on_extra: Box::new(|_, _| {}),
+            on_drop_action: Box::new(|_, _, _, _| {}),
             on_cancel: Box::new(|_| {}),
             enter_guard: None,
         }
@@ -551,6 +989,37 @@ impl FormModal {
         self
     }
 
+    /// Called with (field, action, the form) when action `n` of a field's
+    /// dropdown is chosen. The list has folded up; the form stays open.
+    pub fn on_drop_action(
+        mut self,
+        f: impl Fn(usize, usize, &FormState, &mut TermWindow) + 'static,
+    ) -> Self {
+        self.on_drop_action = Box::new(f);
+        self
+    }
+
+    /// Replace field `field`'s picks from outside, e.g. after the templates
+    /// they come from were edited.
+    pub fn set_picks(
+        &self,
+        field: usize,
+        picks: Vec<(String, String)>,
+        term_window: &mut TermWindow,
+    ) {
+        self.state.borrow_mut().set_picks(field, picks);
+        self.changed(term_window);
+    }
+
+    /// Carry out what choosing a dropdown row did.
+    fn dropped(&self, dropped: Dropped, term_window: &mut TermWindow) {
+        self.changed(term_window);
+        if let Dropped::Action(n) = dropped {
+            let state = self.state.borrow().clone();
+            (self.on_drop_action)(state.focus, n, &state, term_window);
+        }
+    }
+
     /// Called when the form is dismissed with Esc or its cancel button.
     pub fn on_cancel(mut self, f: impl Fn(&mut TermWindow) + 'static) -> Self {
         self.on_cancel = Box::new(f);
@@ -560,6 +1029,16 @@ impl FormModal {
     fn cancel(&self, term_window: &mut TermWindow) {
         term_window.cancel_modal();
         (self.on_cancel)(term_window);
+    }
+
+    /// What field `field` holds; "" if there is no such field.
+    pub fn field_value(&self, field: usize) -> String {
+        self.state
+            .borrow()
+            .fields
+            .get(field)
+            .map(|f| f.value.clone())
+            .unwrap_or_default()
     }
 
     /// Set a field from outside, e.g. after a file picker returns.
@@ -690,6 +1169,18 @@ impl FormModal {
                 }
                 self.changed(term_window);
             }
+            Target::DropButton(i) => {
+                self.state.borrow_mut().toggle_dropdown(i);
+                self.changed(term_window);
+            }
+            Target::DropRow(row) => {
+                let dropped = self.state.borrow_mut().dropdown_choose(row);
+                if let Some(dropped) = dropped {
+                    self.dropped(dropped, term_window);
+                }
+            }
+            Target::DropBackground => {}
+            Target::Card => self.changed(term_window),
             Target::Button(b) => {
                 let button = self.state.borrow().buttons.get(b).cloned();
                 match button {
@@ -710,14 +1201,12 @@ impl FormModal {
         let dpi = term_window.dimensions.dpi as f32;
         let error_color = lin(palette::DANGER);
         let accent = lin(palette::ACCENT);
-        let card = lin(palette::RAISED);
         let text_linear = lin(palette::TEXT);
         let text_color: InheritableColor = text_linear.into();
         let dim_text = lin(palette::TEXT_FAINT);
         let hint_text = lin(palette::TEXT_HINT);
         let label_text = lin(palette::TEXT_MUTED);
         let well = lin(palette::PANEL);
-        let white = lin(palette::WHITE);
         let one = px(dpi, 1.).max(1.).floor();
         let radius = px(dpi, 6.);
         // A field or option: a rounded well inside a one pixel ring. Nested
@@ -733,7 +1222,6 @@ impl FormModal {
             outer
         };
         let well_colors = |fg: LinearRgba| fill(well, fg);
-        let button_colors = |bg: LinearRgba| fill(bg, white);
         let placeholder_text: InheritableColor = hint_text.into();
 
         let state = self.state.borrow();
@@ -893,22 +1381,35 @@ impl FormModal {
                 }
             }
 
+            // A small button beside the box; drawn pressed while what it
+            // opened is open.
+            let side_button = |label: &str, pressed: bool| {
+                let bg = if pressed {
+                    palette::CARD_EDGE
+                } else {
+                    palette::PILL
+                };
+                Element::new(&font, ElementContent::Text(format!(" {label} ")))
+                    .border_corners(Some(rounded(radius)))
+                    .colors(fill(lin(bg), text_linear))
+                    .hover_colors(Some(fill(lin(palette::CARD_EDGE), text_linear)))
+                    .margin(BoxDimension {
+                        left: Dimension::Cells(1.),
+                        right: Dimension::Cells(0.),
+                        top: Dimension::Cells(0.),
+                        bottom: Dimension::Cells(0.),
+                    })
+            };
+            if let (Some(dropdown), true) = (&field.dropdown, field.enabled) {
+                let dropped = state.open.map_or(false, |o| o.field == i);
+                row.push(
+                    side_button(&dropdown.button, dropped).item_type(tag(Target::DropButton(i))),
+                );
+            }
             for (b, button) in state.buttons.iter().enumerate() {
                 if let FormButton::Extra(label, f) = button {
                     if *f == i && field.enabled {
-                        row.push(
-                            Element::new(&font, ElementContent::Text(format!(" {label} ")))
-                                .border_corners(Some(rounded(radius)))
-                                .colors(fill(lin(palette::PILL), text_linear))
-                                .hover_colors(Some(fill(lin(palette::CARD_EDGE), text_linear)))
-                                .margin(BoxDimension {
-                                    left: Dimension::Cells(1.),
-                                    right: Dimension::Cells(0.),
-                                    top: Dimension::Cells(0.),
-                                    bottom: Dimension::Cells(0.),
-                                })
-                                .item_type(tag(Target::Button(b))),
-                        );
+                        row.push(side_button(label, false).item_type(tag(Target::Button(b))));
                     }
                 }
             }
@@ -936,94 +1437,33 @@ impl FormModal {
         rows.push(block(vec![plain(String::new())]));
         let mut buttons = vec![];
         for (b, button) in state.buttons.iter().enumerate() {
-            let (label, c, hover) = match button {
-                FormButton::Primary(l) => {
-                    let (normal, hover) = button_fills(state.danger);
-                    (l, button_colors(lin(normal)), button_colors(lin(hover)))
-                }
-                FormButton::Cancel(l) => (
-                    l,
-                    fill(lin(palette::PILL), text_linear),
-                    fill(lin(palette::CARD_EDGE), text_linear),
-                ),
+            let (label, kind) = match button {
+                FormButton::Primary(l) => (l, ButtonKind::Primary(state.danger)),
+                FormButton::Cancel(l) => (l, ButtonKind::Plain),
                 FormButton::Extra(..) => continue,
             };
             buttons.push(
-                Element::new(&font, ElementContent::Text(format!("  {label}  ")))
-                    .border_corners(Some(rounded(radius)))
-                    .colors(c)
-                    .hover_colors(Some(hover))
-                    .margin(BoxDimension {
-                        left: Dimension::Cells(0.),
-                        right: Dimension::Cells(2.),
-                        top: Dimension::Cells(0.),
-                        bottom: Dimension::Cells(0.),
-                    })
-                    .item_type(tag(Target::Button(b))),
+                dialog_button(&font, dpi, label, kind, true).item_type(tag(Target::Button(b))),
             );
         }
         rows.push(block(buttons));
-        rows.push(block(vec![plain(state.key_hint().to_string()).colors(
-            ElementColors {
-                border: BorderColor::default(),
-                bg: InheritableColor::Inherited,
-                text: hint_text.into(),
-            },
-        )]));
+        rows.push(block(vec![plain(state.key_hint()).colors(ElementColors {
+            border: BorderColor::default(),
+            bg: InheritableColor::Inherited,
+            text: hint_text.into(),
+        })]));
 
-        let desired_pixel_width = width_cells as f32 * cell_w;
-        let inner = Element::new(&font, ElementContent::Children(rows))
-            .colors(fill(card, text_linear))
-            .padding(BoxDimension {
-                left: Dimension::Cells(1.),
-                right: Dimension::Cells(1.),
-                top: Dimension::Cells(0.5),
-                bottom: Dimension::Cells(0.5),
-            })
-            .border_corners(Some(rounded(px(dpi, 7.))))
-            .min_width(Some(Dimension::Pixels(desired_pixel_width - one * 2.)));
-        let element = Element::new(&font, ElementContent::Children(vec![inner]))
-            .colors(fill(lin(palette::CARD_EDGE), text_linear))
-            .padding(BoxDimension::new(Dimension::Pixels(one)))
-            .border_corners(Some(rounded(px(dpi, 8.))))
-            .min_width(Some(Dimension::Pixels(desired_pixel_width)));
-
+        let card_item = tag(Target::Card);
         drop(state);
         *self.targets.borrow_mut() = targets;
 
-        let border = term_window.get_os_border();
-        let top_bar_height = if term_window.show_tab_bar && !term_window.config.tab_bar_at_bottom {
-            term_window.tab_bar_pixel_height().unwrap_or(0.)
-        } else {
-            0.
-        };
-        let top_pixel_y =
-            top_bar_height + border.top.get() as f32 + 2. * metrics.cell_size.height as f32;
-        let x = ((dims.pixel_width as f32 - desired_pixel_width) / 2.).max(0.);
-
-        let computed = term_window.compute_element(
-            &LayoutContext {
-                height: DimensionContext {
-                    dpi: dims.dpi as f32,
-                    pixel_max: dims.pixel_height as f32,
-                    pixel_cell: metrics.cell_size.height as f32,
-                },
-                width: DimensionContext {
-                    dpi: dims.dpi as f32,
-                    pixel_max: dims.pixel_width as f32,
-                    pixel_cell: cell_w,
-                },
-                bounds: euclid::rect(
-                    x,
-                    top_pixel_y,
-                    desired_pixel_width,
-                    (dims.pixel_height as f32 - top_pixel_y).max(0.),
-                ),
-                metrics: &metrics,
-                gl_state: term_window.render_state.as_ref().unwrap(),
-                zindex: 100,
-            },
-            &element,
+        let computed = layout_card(
+            term_window,
+            &font,
+            &metrics,
+            rows,
+            width_cells as f32 * cell_w,
+            card_item,
         )?;
 
         // Put the IME candidate window at the text cursor of the focused field.
@@ -1051,8 +1491,259 @@ impl FormModal {
             ))
         });
 
-        let mut all = term_window.theme_shadow(computed.bounds, px(dpi, 8.), 100)?;
+        let open = state.open;
+        drop(state);
+
+        let card_items = computed.ui_items();
+        let mut all = term_window.theme_shadow(computed.bounds, px(dpi, 8.), CARD_ZINDEX)?;
         all.push(computed);
+        if let Some(open) = open {
+            all.extend(self.compute_dropdown(open, &card_items, term_window, &font, &metrics)?);
+        }
+        Ok(all)
+    }
+
+    /// The list field `open.field` has dropped down, under its box and as
+    /// wide as the box and its button, and beside the list the whole value
+    /// of the highlighted pick. `card` is the form as laid out. The list's
+    /// targets are added to the form's.
+    fn compute_dropdown(
+        &self,
+        open: OpenDropdown,
+        card: &[UIItem],
+        term_window: &mut TermWindow,
+        font: &std::rc::Rc<wezterm_font::LoadedFont>,
+        metrics: &RenderMetrics,
+    ) -> anyhow::Result<Vec<ComputedElement>> {
+        use crate::termwindow::theme::{fill, lin, px, rounded};
+        let item_of = |target: &Target| {
+            let n = self.targets.borrow().iter().position(|t| t == target)?;
+            card.iter()
+                .find(|item| item.item_type == UIItemType::ModalItem(n))
+                .cloned()
+        };
+        let (Some(field), Some(button)) = (
+            item_of(&Target::Field(open.field)),
+            item_of(&Target::DropButton(open.field)),
+        ) else {
+            return Ok(vec![]);
+        };
+        let state = self.state.borrow();
+        let Some(dropdown) = state
+            .fields
+            .get(open.field)
+            .and_then(|f| f.dropdown.clone())
+        else {
+            return Ok(vec![]);
+        };
+        let rows = state.dropdown_rows(open.field);
+        let value = state.highlighted_value().map(str::to_string);
+        drop(state);
+
+        let tag = |t: Target| {
+            let mut targets = self.targets.borrow_mut();
+            targets.push(t);
+            UIItemType::ModalItem(targets.len() - 1)
+        };
+
+        let dims = term_window.dimensions;
+        let dpi = dims.dpi as f32;
+        let window_w = dims.pixel_width as f32;
+        let window_h = dims.pixel_height as f32;
+        let cell_w = metrics.cell_size.width as f32;
+        let one = px(dpi, 1.).max(1.).floor();
+        let pad = px(dpi, 4.);
+        let gap = px(dpi, 3.);
+        let raised = lin(palette::RAISED);
+        let menu_text = lin(palette::MENU_TEXT);
+
+        let left = field.x as f32;
+        let span = (button.x + button.width) as f32 - left;
+        // A row's padding comes on top of its width.
+        let row_pad = cell_w * 0.8;
+        let row_w = (span - (one + pad + row_pad) * 2.).max(0.);
+
+        let mut children = vec![];
+        let mut lit_item = None;
+        let mut after_picks = false;
+        for (row, enabled) in rows {
+            let is_action = matches!(row, DropRow::Action(_));
+            // A hairline between the picks and the actions.
+            if is_action && !after_picks && !children.is_empty() {
+                children.push(
+                    Element::new(font, ElementContent::Children(vec![]))
+                        .display(DisplayType::Block)
+                        .margin(BoxDimension {
+                            left: Dimension::Pixels(px(dpi, 6.)),
+                            right: Dimension::Pixels(px(dpi, 6.)),
+                            top: Dimension::Pixels(pad),
+                            bottom: Dimension::Pixels(pad),
+                        })
+                        .border(BoxDimension {
+                            left: Dimension::Pixels(0.),
+                            right: Dimension::Pixels(0.),
+                            top: Dimension::Pixels(one),
+                            bottom: Dimension::Pixels(0.),
+                        })
+                        .min_width(Some(Dimension::Pixels(
+                            (row_w + row_pad * 2. - px(dpi, 12.)).max(0.),
+                        )))
+                        .colors(ElementColors {
+                            border: BorderColor::new(lin(palette::MENU_SEPARATOR)),
+                            bg: LinearRgba::TRANSPARENT.into(),
+                            text: raised.into(),
+                        }),
+                );
+            }
+            after_picks |= is_action;
+            let label = match row {
+                DropRow::Pick(n) => dropdown.picks[n].0.clone(),
+                DropRow::Empty => dropdown.empty.clone(),
+                DropRow::Action(n) => dropdown.actions[n].label.clone(),
+            };
+            let lit = open.highlight == Some(row);
+            let colors = if lit {
+                fill(lin(palette::MENU_HOVER), lin(palette::WHITE))
+            } else if enabled {
+                fill(raised, menu_text)
+            } else {
+                fill(raised, lin(palette::TEXT_FAINT))
+            };
+            let mut e = Element::new(font, ElementContent::Text(label))
+                .display(DisplayType::Block)
+                .padding(BoxDimension {
+                    left: Dimension::Pixels(row_pad),
+                    right: Dimension::Pixels(row_pad),
+                    top: Dimension::Cells(0.15),
+                    bottom: Dimension::Cells(0.15),
+                })
+                .border_corners(Some(rounded(px(dpi, 5.))))
+                .min_width(Some(Dimension::Pixels(row_w)))
+                .colors(colors);
+            if enabled {
+                let item = tag(Target::DropRow(row));
+                if lit {
+                    lit_item = Some(item.clone());
+                }
+                e = e.item_type(item);
+            }
+            children.push(e);
+        }
+
+        let inner = Element::new(font, ElementContent::Children(children))
+            .display(DisplayType::Block)
+            .padding(BoxDimension::new(Dimension::Pixels(pad)))
+            .border_corners(Some(rounded(px(dpi, 7.))))
+            .colors(fill(raised, menu_text));
+        let list = Element::new(font, ElementContent::Children(vec![inner]))
+            .display(DisplayType::Block)
+            .padding(BoxDimension::new(Dimension::Pixels(one)))
+            .border_corners(Some(rounded(px(dpi, 8.))))
+            .colors(fill(lin(palette::CARD_EDGE), menu_text))
+            .min_width(Some(Dimension::Pixels(span)))
+            .item_type(tag(Target::DropBackground));
+
+        // Laid out at the origin, then moved to where it fits.
+        let layout = |element: &Element, zindex: i8| {
+            term_window.compute_element(
+                &LayoutContext {
+                    height: DimensionContext {
+                        dpi,
+                        pixel_max: window_h,
+                        pixel_cell: metrics.cell_size.height as f32,
+                    },
+                    width: DimensionContext {
+                        dpi,
+                        pixel_max: window_w,
+                        pixel_cell: cell_w,
+                    },
+                    bounds: euclid::rect(0., 0., window_w, window_h),
+                    metrics,
+                    gl_state: term_window.render_state.as_ref().unwrap(),
+                    zindex,
+                },
+                element,
+            )
+        };
+
+        let mut list = layout(&list, 110)?;
+        let (list_w, list_h) = (list.bounds.width(), list.bounds.height());
+        // Under the field, or over it if there is no room below.
+        let below = (button.y + button.height) as f32 + gap;
+        let y = if below + list_h <= window_h {
+            below
+        } else {
+            (field.y as f32 - gap - list_h).max(0.)
+        };
+        let x = left.min((window_w - list_w).max(0.));
+        list.translate(euclid::vec2(x, y));
+
+        let mut all = term_window.theme_shadow(list.bounds, px(dpi, 8.), 110)?;
+        let lit_row = lit_item.and_then(|lit| {
+            list.ui_items()
+                .into_iter()
+                .find(|item| item.item_type == lit)
+        });
+        let list_bounds = list.bounds;
+        all.push(list);
+
+        let (Some(value), Some(lit_row)) = (value, lit_row) else {
+            return Ok(all);
+        };
+        // The whole value, beside the list on whichever side has room for
+        // it, else under it; wrapped to the room.
+        let margin = cell_w;
+        let text_pad = cell_w * 0.8;
+        let right_room = window_w - (list_bounds.max_x() + gap) - margin;
+        let left_room = list_bounds.min_x() - gap - margin;
+        let enough = 24. * cell_w;
+        #[derive(PartialEq)]
+        enum Side {
+            Right,
+            Left,
+            Below,
+        }
+        let (side, room) = if right_room >= enough {
+            (Side::Right, right_room)
+        } else if left_room >= enough {
+            (Side::Left, left_room)
+        } else {
+            (Side::Below, window_w - margin * 2.)
+        };
+        let cells = (((room - text_pad * 2. - one * 2.) / cell_w).max(1.) as usize).min(60);
+        let lines = wrap_cells(&value, cells)
+            .into_iter()
+            .map(|line| Element::new(font, ElementContent::Text(line)).display(DisplayType::Block))
+            .collect();
+        let tip = Element::new(font, ElementContent::Children(lines))
+            .display(DisplayType::Block)
+            .padding(BoxDimension {
+                left: Dimension::Pixels(text_pad),
+                right: Dimension::Pixels(text_pad),
+                top: Dimension::Cells(0.3),
+                bottom: Dimension::Cells(0.3),
+            })
+            .border_corners(Some(rounded(px(dpi, 5.))))
+            .colors(fill(lin(palette::PANEL), lin(palette::TEXT_STRONG)));
+        let tip = Element::new(font, ElementContent::Children(vec![tip]))
+            .display(DisplayType::Block)
+            .padding(BoxDimension::new(Dimension::Pixels(one)))
+            .border_corners(Some(rounded(px(dpi, 6.))))
+            .colors(fill(lin(palette::CARD_EDGE), lin(palette::TEXT_STRONG)));
+        let mut tip = layout(&tip, 120)?;
+        let (tip_w, tip_h) = (tip.bounds.width(), tip.bounds.height());
+        let (tx, ty) = match side {
+            Side::Right => (list_bounds.max_x() + gap, lit_row.y as f32),
+            Side::Left => (list_bounds.min_x() - gap - tip_w, lit_row.y as f32),
+            Side::Below => (
+                list_bounds.min_x().min(window_w - tip_w - margin).max(0.),
+                list_bounds.max_y() + gap,
+            ),
+        };
+        let ty = ty.min(window_h - tip_h).max(0.);
+        tip.translate(euclid::vec2(tx, ty));
+        all.extend(term_window.theme_shadow(tip.bounds, px(dpi, 6.), 120)?);
+        all.push(tip);
         Ok(all)
     }
 }
@@ -1095,6 +1786,21 @@ impl Modal for FormModal {
         mods: KeyModifiers,
         term_window: &mut TermWindow,
     ) -> anyhow::Result<bool> {
+        let was_open = self.state.borrow().open.is_some();
+        let drop_key = self.state.borrow_mut().dropdown_key(&key, mods);
+        match drop_key {
+            Some(DropKey::Used) => {
+                self.changed(term_window);
+                return Ok(true);
+            }
+            Some(DropKey::Dropped(dropped)) => {
+                self.dropped(dropped, term_window);
+                return Ok(true);
+            }
+            // The list folded up and the key goes on to the form.
+            None if was_open => self.changed(term_window),
+            None => {}
+        }
         let edit = self.state.borrow_mut().edit_key(&key, mods);
         if let Some(edit) = edit {
             self.apply_edit(edit, term_window);
@@ -1235,7 +1941,20 @@ impl Modal for FormModal {
         term_window: &mut TermWindow,
     ) -> bool {
         let target = self.targets.borrow().get(index).cloned();
+        let keeps_list = matches!(
+            target,
+            Some(Target::DropRow(_) | Target::DropButton(_) | Target::DropBackground)
+        );
+        if event.kind == WMEK::Press(MousePress::Left) && !keeps_list {
+            self.state.borrow_mut().close_dropdown();
+        }
         match (&event.kind, target) {
+            (WMEK::Move, Some(Target::DropRow(row))) => {
+                if self.state.borrow_mut().dropdown_hover(row) {
+                    self.changed(term_window);
+                }
+                false
+            }
             (WMEK::Press(MousePress::Left), Some(Target::Field(i))) => {
                 let streak = term_window
                     .last_mouse_click
@@ -1771,5 +2490,296 @@ mod test {
         f.errors = vec![(0, "坏".into()), (1, "也坏".into())];
         f.insert("x");
         assert_eq!(f.errors, vec![(1, "也坏".to_string())]);
+    }
+
+    fn dropdown(picks: &[(&str, &str)]) -> Dropdown {
+        Dropdown {
+            button: "模板 ▾".into(),
+            picks: picks
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect(),
+            empty: "还没有模板".into(),
+            actions: vec![
+                DropAction::new("把当前命令存为模板…", true),
+                DropAction::new("管理模板…", false),
+            ],
+        }
+    }
+
+    /// 名称, then 命令 with two templates to drop down.
+    fn command_form(value: &str) -> FormState {
+        FormState::new(
+            "新建会话",
+            vec![
+                Field::text("名称", "x"),
+                Field::text("命令", value)
+                    .with_dropdown(dropdown(&[("甲", "echo a"), ("乙", "echo b")])),
+            ],
+            vec![
+                FormButton::Primary("保存".into()),
+                FormButton::Cancel("取消".into()),
+            ],
+        )
+    }
+
+    #[test]
+    fn a_dropdown_lists_its_picks_then_its_actions() {
+        let f = command_form("ls");
+        assert_eq!(
+            f.dropdown_rows(1),
+            vec![
+                (DropRow::Pick(0), true),
+                (DropRow::Pick(1), true),
+                (DropRow::Action(0), true),
+                (DropRow::Action(1), true),
+            ]
+        );
+        assert_eq!(f.dropdown_rows(0), vec![], "名称 has no dropdown");
+    }
+
+    #[test]
+    fn an_action_that_needs_a_value_is_off_while_the_field_is_blank() {
+        let f = command_form("  ");
+        assert_eq!(f.dropdown_rows(1)[2], (DropRow::Action(0), false));
+        assert_eq!(f.dropdown_rows(1)[3], (DropRow::Action(1), true));
+    }
+
+    #[test]
+    fn with_nothing_to_pick_the_dropdown_says_so() {
+        let mut f = command_form("ls");
+        f.set_picks(1, vec![]);
+        assert_eq!(
+            f.dropdown_rows(1),
+            vec![
+                (DropRow::Empty, false),
+                (DropRow::Action(0), true),
+                (DropRow::Action(1), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn opening_a_dropdown_focuses_its_field() {
+        let mut f = command_form("ls");
+        assert_eq!(f.focus, 0);
+        f.open_dropdown(1);
+        assert_eq!(
+            f.open,
+            Some(OpenDropdown {
+                field: 1,
+                highlight: None
+            })
+        );
+        assert_eq!(f.focus, 1);
+        f.toggle_dropdown(1);
+        assert_eq!(f.open, None);
+        f.toggle_dropdown(1);
+        assert!(f.open.is_some());
+        f.close_dropdown();
+        assert_eq!(f.open, None);
+        // A field without one, or a disabled one, drops nothing down.
+        f.open_dropdown(0);
+        assert_eq!(f.open, None);
+        f.fields[1].enabled = false;
+        f.open_dropdown(1);
+        assert_eq!(f.open, None);
+    }
+
+    fn highlight(f: &FormState) -> Option<DropRow> {
+        f.open.and_then(|o| o.highlight)
+    }
+
+    #[test]
+    fn arrows_move_over_the_rows_that_can_be_chosen_and_wrap() {
+        let mut f = command_form("");
+        f.open_dropdown(1);
+        f.dropdown_step(1);
+        assert_eq!(highlight(&f), Some(DropRow::Pick(0)));
+        f.dropdown_step(1);
+        assert_eq!(highlight(&f), Some(DropRow::Pick(1)));
+        // 存为模板 needs a command, and the field is blank: skipped.
+        f.dropdown_step(1);
+        assert_eq!(highlight(&f), Some(DropRow::Action(1)));
+        f.dropdown_step(1);
+        assert_eq!(highlight(&f), Some(DropRow::Pick(0)));
+        f.dropdown_step(-1);
+        assert_eq!(highlight(&f), Some(DropRow::Action(1)));
+        // From nothing highlighted, up starts at the bottom.
+        f.close_dropdown();
+        f.open_dropdown(1);
+        f.dropdown_step(-1);
+        assert_eq!(highlight(&f), Some(DropRow::Action(1)));
+    }
+
+    #[test]
+    fn moving_to_another_field_folds_the_list_up() {
+        let mut f = command_form("ls");
+        f.open_dropdown(1);
+        f.focus_field(1);
+        assert!(f.open.is_some(), "same field: stays");
+        f.focus_prev();
+        assert_eq!(f.open, None);
+    }
+
+    #[test]
+    fn the_pointer_highlights_only_rows_that_can_be_chosen() {
+        let mut f = command_form("");
+        f.open_dropdown(1);
+        assert!(f.dropdown_hover(DropRow::Pick(1)));
+        assert!(!f.dropdown_hover(DropRow::Pick(1)), "no change");
+        assert!(!f.dropdown_hover(DropRow::Action(0)));
+        assert_eq!(highlight(&f), Some(DropRow::Pick(1)));
+        f.set_picks(1, vec![]);
+        assert!(!f.dropdown_hover(DropRow::Empty));
+    }
+
+    #[test]
+    fn the_highlighted_pick_shows_its_value() {
+        let mut f = command_form("");
+        assert_eq!(f.highlighted_value(), None);
+        f.open_dropdown(1);
+        assert_eq!(f.highlighted_value(), None);
+        f.dropdown_hover(DropRow::Pick(1));
+        assert_eq!(f.highlighted_value(), Some("echo b"));
+        f.dropdown_hover(DropRow::Action(1));
+        assert_eq!(f.highlighted_value(), None);
+    }
+
+    #[test]
+    fn picking_puts_the_value_in_the_field_and_closes_the_list() {
+        let mut f = command_form("old");
+        f.errors = vec![(1, "命令无法解析".into())];
+        f.open_dropdown(1);
+        assert_eq!(f.dropdown_choose(DropRow::Pick(1)), Some(Dropped::Picked));
+        assert_eq!(f.value("命令"), "echo b");
+        assert_eq!(f.open, None);
+        assert_eq!(f.focus, 1);
+        assert_eq!(f.caret, Caret::at_end("echo b"));
+        assert_eq!(f.errors, vec![]);
+    }
+
+    #[test]
+    fn choosing_an_action_closes_the_list_and_says_which() {
+        let mut f = command_form("ls");
+        f.open_dropdown(1);
+        assert_eq!(
+            f.dropdown_choose(DropRow::Action(1)),
+            Some(Dropped::Action(1))
+        );
+        assert_eq!(f.open, None);
+        assert_eq!(f.value("命令"), "ls");
+    }
+
+    #[test]
+    fn a_row_that_cannot_be_chosen_does_nothing() {
+        let mut f = command_form("");
+        f.open_dropdown(1);
+        assert_eq!(f.dropdown_choose(DropRow::Action(0)), None);
+        assert!(f.open.is_some(), "still open");
+        f.set_picks(1, vec![]);
+        assert_eq!(f.dropdown_choose(DropRow::Empty), None);
+        // Nor does anything with the list closed.
+        f.close_dropdown();
+        assert_eq!(f.dropdown_choose(DropRow::Pick(0)), None);
+    }
+
+    #[test]
+    fn new_picks_drop_the_highlight() {
+        let mut f = command_form("");
+        f.open_dropdown(1);
+        f.dropdown_hover(DropRow::Pick(1));
+        f.set_picks(1, vec![("丙".into(), "echo c".into())]);
+        assert_eq!(highlight(&f), None);
+        assert!(f.open.is_some());
+        assert_eq!(f.dropdown_rows(1)[0], (DropRow::Pick(0), true));
+        assert_eq!(f.dropdown_rows(1).len(), 3);
+    }
+
+    #[test]
+    fn alt_down_or_f4_drops_the_list_down_on_the_current_value() {
+        let alt = KeyModifiers::ALT;
+        let mut f = command_form("echo b");
+        // Not on a field without one.
+        assert_eq!(f.dropdown_key(&KeyCode::DownArrow, alt), None);
+        f.focus_field(1);
+        assert_eq!(
+            f.dropdown_key(&KeyCode::DownArrow, alt),
+            Some(DropKey::Used)
+        );
+        assert_eq!(highlight(&f), Some(DropRow::Pick(1)));
+        // Alt+Down again, or F4, folds it back up.
+        assert_eq!(
+            f.dropdown_key(&KeyCode::DownArrow, alt),
+            Some(DropKey::Used)
+        );
+        assert_eq!(f.open, None);
+        let mut f = command_form("not a template");
+        f.focus_field(1);
+        assert_eq!(
+            f.dropdown_key(&KeyCode::Function(4), NONE),
+            Some(DropKey::Used)
+        );
+        assert_eq!(highlight(&f), Some(DropRow::Pick(0)));
+        assert_eq!(
+            f.dropdown_key(&KeyCode::Function(4), NONE),
+            Some(DropKey::Used)
+        );
+        assert_eq!(f.open, None);
+    }
+
+    #[test]
+    fn keys_on_an_open_list() {
+        let mut f = command_form("ls");
+        f.open_dropdown(1);
+        assert_eq!(
+            f.dropdown_key(&KeyCode::DownArrow, NONE),
+            Some(DropKey::Used)
+        );
+        assert_eq!(
+            f.dropdown_key(&KeyCode::DownArrow, NONE),
+            Some(DropKey::Used)
+        );
+        assert_eq!(f.dropdown_key(&KeyCode::UpArrow, NONE), Some(DropKey::Used));
+        assert_eq!(highlight(&f), Some(DropRow::Pick(0)));
+        assert_eq!(
+            f.dropdown_key(&KeyCode::Enter, NONE),
+            Some(DropKey::Dropped(Dropped::Picked))
+        );
+        assert_eq!(f.value("命令"), "echo a");
+        // Esc folds the list up and leaves the form open.
+        f.open_dropdown(1);
+        assert_eq!(f.dropdown_key(&KeyCode::Escape, NONE), Some(DropKey::Used));
+        assert_eq!(f.open, None);
+        // Enter with nothing highlighted only folds it up: it doesn't save.
+        f.open_dropdown(1);
+        assert_eq!(f.dropdown_key(&KeyCode::Enter, NONE), Some(DropKey::Used));
+        assert_eq!(f.open, None);
+        // Anything else folds it up and goes to the form.
+        f.open_dropdown(1);
+        assert_eq!(f.dropdown_key(&KeyCode::Char('x'), NONE), None);
+        assert_eq!(f.open, None);
+        // With it closed, plain arrows are the form's.
+        assert_eq!(f.dropdown_key(&KeyCode::DownArrow, NONE), None);
+    }
+
+    #[test]
+    fn an_open_list_names_its_keys() {
+        let mut f = command_form("ls");
+        assert_eq!(f.key_hint(), "Tab 切换　Enter 确定　Esc 取消");
+        f.focus_field(1);
+        assert_eq!(f.key_hint(), "Tab 切换　Alt+↓ 模板　Enter 确定　Esc 取消");
+        f.open_dropdown(1);
+        assert_eq!(f.key_hint(), "↑↓ 选择　Enter 选定　Esc 收起");
+    }
+
+    #[test]
+    fn a_long_value_wraps_to_the_cells_given() {
+        assert_eq!(wrap_cells("abcdefg", 3), vec!["abc", "def", "g"]);
+        // A CJK character is two cells and is never split.
+        assert_eq!(wrap_cells("ab中文", 3), vec!["ab", "中", "文"]);
+        assert_eq!(wrap_cells("", 3), vec![String::new()]);
+        // Too narrow for a wide character still makes progress.
+        assert_eq!(wrap_cells("中", 1), vec!["中"]);
     }
 }

@@ -1,5 +1,5 @@
 //! The system's open and save dialogs, for picking files to upload and where
-//! to put a download.
+//! to put a download, and its folder dialog, for where a session starts.
 //!
 //! Each dialog runs modally on a thread of its own, so the window keeps
 //! painting while it is open.
@@ -109,6 +109,52 @@ pub fn can_pick_files() -> bool {
     cfg!(windows)
 }
 
+/// Where a folder dialog opens: the folder `typed` names, if it names one.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn start_folder(typed: &str, is_dir: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let path = PathBuf::from(typed.trim());
+    (!typed.trim().is_empty() && is_dir(&path)).then_some(path)
+}
+
+/// What an IFileDialog's Show returning `hresult` means: Some(true) for
+/// picked, Some(false) for cancelled, None for failed.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn shown(hresult: i32) -> Option<bool> {
+    /// HRESULT_FROM_WIN32(ERROR_CANCELLED)
+    const CANCELLED: i32 = 0x800704C7u32 as i32;
+    match hresult {
+        CANCELLED => Some(false),
+        h if h >= 0 => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether there is a dialog to pick folders with.
+pub fn can_pick_folders() -> bool {
+    cfg!(windows)
+}
+
+/// A folder picked in the system's folder dialog, which opens at the folder
+/// `typed` names, if any; None when it is cancelled.
+#[cfg(windows)]
+pub async fn pick_folder(owner: Owner, typed: String) -> Result<Option<PathBuf>, String> {
+    let start = start_folder(&typed, |p| p.is_dir());
+    let picked =
+        promise::spawn::spawn_into_new_thread(move || Ok(win::pick_folder(owner, start))).await;
+    match picked {
+        Ok(result) => result,
+        Err(err) => {
+            log::error!("folder dialog: {err:#}");
+            Err(format!("{err:#}"))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub async fn pick_folder(_owner: Owner, _typed: String) -> Result<Option<PathBuf>, String> {
+    Ok(None)
+}
+
 /// Where to save a download; None when the dialog is cancelled.
 #[cfg(windows)]
 pub async fn pick_save_file(owner: Owner, suggested: &str) -> Option<PathBuf> {
@@ -154,7 +200,7 @@ fn free_download_path(dir: &Path, name: &str, exists: impl Fn(&Path) -> bool) ->
 
 #[cfg(windows)]
 mod win {
-    use super::{com_taken, dialog_outcome, parse_multi_select, Outcome, Owner};
+    use super::{com_taken, dialog_outcome, parse_multi_select, shown, Outcome, Owner};
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use windows_sys::Win32::System::Com::{
@@ -263,6 +309,62 @@ mod win {
             }
         }
     }
+
+    /// The shell's folder dialog: IFileOpenDialog told to pick folders,
+    /// which unlike the old SHBrowseForFolder tree looks like Explorer.
+    pub fn pick_folder(owner: Owner, start: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+        use windows::Win32::UI::Shell::{
+            FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+            FILEOPENDIALOGOPTIONS, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS,
+            SIGDN_FILESYSPATH,
+        };
+        let failed = |err: windows::core::Error| format!("文件夹对话框出错（{err}）");
+
+        let _com = Com::init();
+        unsafe {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(failed)?;
+            let options = dialog.GetOptions().map_err(failed)?;
+            dialog
+                .SetOptions(FILEOPENDIALOGOPTIONS(
+                    options.0 | FOS_PICKFOLDERS.0 | FOS_FORCEFILESYSTEM.0 | FOS_NOCHANGEDIR.0,
+                ))
+                .map_err(failed)?;
+            if let Some(start) = start {
+                let path = wide(start.as_os_str());
+                // A folder that can't be opened just leaves the dialog where
+                // it would have been.
+                if let Ok(item) =
+                    SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(path.as_ptr()), None)
+                {
+                    let _ = dialog.SetFolder(item);
+                }
+            }
+            let hresult = match dialog.Show(HWND(owner.0)) {
+                Ok(()) => 0,
+                Err(err) => err.code().0,
+            };
+            match shown(hresult) {
+                Some(true) => {}
+                Some(false) => return Ok(None),
+                None => {
+                    return Err(format!("文件夹对话框出错（代码 {:#x}）", hresult as u32));
+                }
+            }
+            let item = dialog.GetResult().map_err(failed)?;
+            let name = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(failed)?;
+            let mut len = 0;
+            while *name.0.add(len) != 0 {
+                len += 1;
+            }
+            let path = String::from_utf16_lossy(std::slice::from_raw_parts(name.0, len));
+            CoTaskMemFree(name.0 as *const _);
+            Ok(Some(PathBuf::from(path)))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -315,6 +417,27 @@ mod test {
             free_download_path(dir, ".bashrc", have(&[".bashrc"])),
             PathBuf::from("dl").join(".bashrc (1)")
         );
+    }
+
+    #[test]
+    fn a_folder_dialog_opens_at_the_folder_typed_if_there_is_one() {
+        use std::path::{Path, PathBuf};
+        let dirs = |p: &Path| p == Path::new(r"D:\work") || p == Path::new("D:/a b");
+        assert_eq!(
+            start_folder(r" D:\work ", dirs),
+            Some(PathBuf::from(r"D:\work"))
+        );
+        assert_eq!(start_folder("D:/a b", dirs), Some(PathBuf::from("D:/a b")));
+        assert_eq!(start_folder("", dirs), None);
+        assert_eq!(start_folder("   ", dirs), None);
+        assert_eq!(start_folder(r"D:\gone", dirs), None);
+    }
+
+    #[test]
+    fn a_folder_dialog_that_is_dismissed_was_cancelled() {
+        assert_eq!(shown(0), Some(true)); // S_OK
+        assert_eq!(shown(0x800704C7u32 as i32), Some(false)); // ERROR_CANCELLED
+        assert_eq!(shown(0x80004005u32 as i32), None); // E_FAIL
     }
 
     #[test]

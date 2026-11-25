@@ -1036,41 +1036,52 @@ impl super::TermWindow {
     fn show_local_editor(&mut self, target: EditTarget, name: String, spawn: SessionSpawn) {
         let old = spawn.clone();
         let new = matches!(target, EditTarget::New { .. });
-        let form = FormModal::new(forms::local_form(new, &name, &spawn))
-            .validate(forms::validate_local_form)
-            .on_submit(move |state, tw| {
-                let (new_name, spawn) = forms::local_form_values(state, &old);
-                match target {
-                    EditTarget::Existing(id) => with_store(|store| {
-                        store.mutate(|tree| {
-                            if let Some(node) = tree.find_mut(id) {
-                                if !new_name.is_empty() {
-                                    node.name = new_name;
-                                }
-                                if let NodeKind::Session { spawn: s } = &mut node.kind {
-                                    *s = spawn;
-                                }
+        let form = FormModal::new(forms::local_form(
+            new,
+            &name,
+            &spawn,
+            &wezterm_sessions::templates::load_command_templates(),
+            crate::sftp::dialogs::can_pick_folders(),
+        ))
+        .validate(forms::validate_local_form)
+        .on_extra(|field, tw| tw.browse_folder_for_form_field(field))
+        .on_drop_action(|field, action, state, tw| {
+            let command = state.fields[field].value.clone();
+            tw.command_template_action(field, action, &command);
+        })
+        .on_submit(move |state, tw| {
+            let (new_name, spawn) = forms::local_form_values(state, &old);
+            match target {
+                EditTarget::Existing(id) => with_store(|store| {
+                    store.mutate(|tree| {
+                        if let Some(node) = tree.find_mut(id) {
+                            if !new_name.is_empty() {
+                                node.name = new_name;
                             }
-                        })
-                    }),
-                    EditTarget::New { parent } => {
-                        let name = if new_name.is_empty() {
-                            name.clone()
-                        } else {
-                            new_name
-                        };
-                        let id = with_store(|store| {
-                            store.mutate(|tree| {
-                                tree.add_new(parent, id_in_use_elsewhere, |id| {
-                                    SessionNode::session(id, name, spawn)
-                                })
+                            if let NodeKind::Session { spawn: s } = &mut node.kind {
+                                *s = spawn;
+                            }
+                        }
+                    })
+                }),
+                EditTarget::New { parent } => {
+                    let name = if new_name.is_empty() {
+                        name.clone()
+                    } else {
+                        new_name
+                    };
+                    let id = with_store(|store| {
+                        store.mutate(|tree| {
+                            tree.add_new(parent, id_in_use_elsewhere, |id| {
+                                SessionNode::session(id, name, spawn)
                             })
-                        });
-                        tw.sidebar.selected = Some(id);
-                    }
+                        })
+                    });
+                    tw.sidebar.selected = Some(id);
                 }
-                tw.invalidate_sidebar();
-            });
+            }
+            tw.invalidate_sidebar();
+        });
         self.open_form(form);
     }
 
@@ -1121,12 +1132,50 @@ impl super::TermWindow {
     }
 
     /// The "浏览…" button of a form field: pick a file for it.
+    fn browse_for_form_field(&mut self, field: usize) {
+        self.fill_form_field_from(field, |owner, _| async move {
+            match crate::sftp::dialogs::pick_open_files(owner, false).await {
+                Ok(picked) => picked.into_iter().next(),
+                Err(why) => {
+                    log::error!("picking a key file: {why}");
+                    None
+                }
+            }
+        });
+    }
+
+    /// The "浏览…" button of a directory field: pick a folder for it,
+    /// starting at the one typed there.
+    fn browse_folder_for_form_field(&mut self, field: usize) {
+        self.fill_form_field_from(field, |owner, typed| async move {
+            match crate::sftp::dialogs::pick_folder(owner, typed).await {
+                Ok(picked) => picked,
+                Err(why) => {
+                    log::error!("picking a folder: {why}");
+                    None
+                }
+            }
+        });
+    }
+
+    /// Fill field `field` of the form that is up with the path a dialog
+    /// picks; `pick` is given the dialog's owner and what the field holds.
     ///
     /// The dialog has a thread of its own, so the form may have gone, or
     /// been replaced, by the time it returns; only the form that asked gets
     /// the answer.
-    fn browse_for_form_field(&mut self, field: usize) {
+    fn fill_form_field_from<F, Fut>(&mut self, field: usize, pick: F)
+    where
+        F: FnOnce(crate::sftp::dialogs::Owner, String) -> Fut + 'static,
+        Fut: std::future::Future<Output = Option<std::path::PathBuf>> + 'static,
+    {
         let Some(modal) = self.get_modal() else {
+            return;
+        };
+        let Some(typed) = modal
+            .downcast_ref::<FormModal>()
+            .map(|form| form.field_value(field))
+        else {
             return;
         };
         let asked = std::rc::Rc::as_ptr(&modal) as *const () as usize;
@@ -1135,14 +1184,7 @@ impl super::TermWindow {
         };
         promise::spawn::spawn(async move {
             let owner = crate::sftp::dialogs::owner_of(&window);
-            let picked = match crate::sftp::dialogs::pick_open_files(owner, false).await {
-                Ok(picked) => picked,
-                Err(why) => {
-                    log::error!("picking a key file: {why}");
-                    return;
-                }
-            };
-            let Some(path) = picked.into_iter().next() else {
+            let Some(path) = pick(owner, typed).await else {
                 return;
             };
             let value = path.display().to_string();
