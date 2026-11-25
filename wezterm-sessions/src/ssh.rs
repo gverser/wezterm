@@ -9,7 +9,7 @@
 //! directory to be portable between machines, and asked for no master
 //! password.
 
-use crate::store::{quarantine_file_name, temp_file_name};
+use crate::store::{load_json_or_default, save_json};
 use crate::tree::NodeId;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cell::RefCell;
@@ -98,52 +98,13 @@ pub fn ssh_hosts_file_name() -> PathBuf {
     config::DATA_DIR.join("ssh_hosts.json")
 }
 
-/// Load the hosts, falling back to none. Mirrors `store::load_from`: a missing
-/// file is normal, and one that won't parse is moved aside to `.json.bad`.
+/// Load the hosts, falling back to none; see `store::load_json`.
 pub fn load_ssh_hosts_from(path: &Path) -> SshHosts {
-    let data = match std::fs::read_to_string(path) {
-        Ok(data) => data,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return SshHosts::default();
-        }
-        Err(err) => {
-            log::error!("failed to read {}: {err:#}", path.display());
-            return SshHosts::default();
-        }
-    };
-
-    match serde_json::from_str::<SshHosts>(&data) {
-        Ok(hosts) => hosts,
-        Err(err) => {
-            let bad = quarantine_file_name(path);
-            log::error!(
-                "{} is not valid ssh host data ({err:#}); preserving it as {} and \
-                 starting with no saved ssh hosts",
-                path.display(),
-                bad.display()
-            );
-            if let Err(err) = std::fs::rename(path, &bad) {
-                log::error!(
-                    "additionally, failed to move {} aside to {}: {err:#}",
-                    path.display(),
-                    bad.display()
-                );
-            }
-            SshHosts::default()
-        }
-    }
+    load_json_or_default(path, "ssh host data")
 }
 
-/// Write the hosts out atomically.
 pub fn save_ssh_hosts_to(path: &Path, hosts: &SshHosts) -> anyhow::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let json = serde_json::to_string_pretty(hosts)?;
-    let tmp = temp_file_name(path);
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    save_json(path, hosts)
 }
 
 /// The saved hosts plus the file they came from. Every change is persisted

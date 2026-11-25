@@ -24,61 +24,79 @@ pub(crate) fn quarantine_file_name(path: &Path) -> PathBuf {
     path.with_extension("json.bad")
 }
 
-/// Load the tree, falling back to an empty one.
+/// The data in JSON file `path`, or None if there is none to be had.
 ///
-/// This deliberately cannot fail: a missing file is the normal first-run case,
-/// and for anything else we would rather show an empty sidebar than refuse to
-/// start. A file that exists but doesn't parse is moved aside to
-/// `sessions.json.bad` so that the user can recover it by hand.
-pub fn load_from(path: &Path) -> SessionTree {
+/// This deliberately cannot fail: a missing file is the normal first-run
+/// case, and for anything else the caller would rather start empty than
+/// refuse to start. A file that exists but doesn't parse is moved aside to
+/// `.json.bad` so that the user can recover it by hand. `what` names the
+/// data in the log.
+pub(crate) fn load_json<T: serde::de::DeserializeOwned>(path: &Path, what: &str) -> Option<T> {
     let data = match std::fs::read_to_string(path) {
         Ok(data) => data,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return SessionTree::new();
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
         Err(err) => {
             log::error!("failed to read {}: {err:#}", path.display());
-            return SessionTree::new();
+            return None;
         }
     };
 
-    match serde_json::from_str::<SessionTree>(&data) {
-        Ok(mut tree) => {
-            tree.reseed_ids();
-            tree
-        }
+    match serde_json::from_str::<T>(&data) {
+        Ok(value) => Some(value),
         Err(err) => {
             let bad = quarantine_file_name(path);
             log::error!(
-                "{} is not valid session data ({err:#}); preserving it as {} and \
-                 starting with an empty session tree",
+                "{} is not valid {what} ({err:#}); preserving it as {} and \
+                 starting without it",
                 path.display(),
                 bad.display()
             );
             if let Err(err) = std::fs::rename(path, &bad) {
                 log::error!(
-                    "additionally, failed to move {} aside to {}: {err:#}. \
-                     The file has been left alone; the sidebar will not overwrite it.",
+                    "additionally, failed to move {} aside to {}: {err:#}",
                     path.display(),
                     bad.display()
                 );
             }
-            SessionTree::new()
+            None
         }
     }
 }
 
-/// Write the tree out atomically: a crash mid-write must not truncate the
-/// user's session list.
-pub fn save_to(path: &Path, tree: &SessionTree) -> anyhow::Result<()> {
+/// `load_json`, starting from the default when there is nothing to load.
+pub(crate) fn load_json_or_default<T: serde::de::DeserializeOwned + Default>(
+    path: &Path,
+    what: &str,
+) -> T {
+    load_json(path, what).unwrap_or_default()
+}
+
+/// Write JSON file `path` atomically: a crash mid-write must not truncate
+/// what the user saved.
+pub(crate) fn save_json<T: serde::Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let json = serde_json::to_string_pretty(tree)?;
+    let json = serde_json::to_string_pretty(value)?;
     let tmp = temp_file_name(path);
     std::fs::write(&tmp, json)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Load the tree, falling back to an empty one; see `load_json`.
+pub fn load_from(path: &Path) -> SessionTree {
+    match load_json::<SessionTree>(path, "session data") {
+        Some(mut tree) => {
+            tree.reseed_ids();
+            tree
+        }
+        None => SessionTree::new(),
+    }
+}
+
+pub fn save_to(path: &Path, tree: &SessionTree) -> anyhow::Result<()> {
+    save_json(path, tree)
 }
 
 /// The session tree plus the file it came from.
