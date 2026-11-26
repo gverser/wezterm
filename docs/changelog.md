@@ -96,8 +96,9 @@ As features stabilize some brief notes about them will accumulate here.
   sidebar](config/lua/config/session_sidebar_enabled.md#directory-and-command-templates):
   the session form's 命令 field drops down saved, named commands, showing each
   one's whole command on hover, and can save what is typed there as a new one;
-  *管理模板…* adds, edits and deletes them. *浏览…* beside 目录 picks the
-  directory in the system's folder dialog (Windows).
+  *管理模板…* adds, edits, deletes and reorders them. *浏览…* beside 目录
+  picks the directory in the system's folder dialog (Windows), inside the
+  distribution for a WSL domain.
 * Session sidebar: an optional tree of saved sessions down the left edge of the
   window, enabled with
   [session_sidebar_enabled](config/lua/config/session_sidebar_enabled.md) and

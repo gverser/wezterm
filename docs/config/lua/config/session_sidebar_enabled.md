@@ -127,6 +127,17 @@ In the form of a session that isn't an ssh one, *浏览…* beside 目录 opens 
 system's folder dialog, starting at the folder already typed there, and puts
 the folder picked into the field. The button is only there on Windows.
 
+Where the dialog looks depends on 域:
+
+* A [WSL domain](../WslDomain.md): it opens inside the distribution, at
+  `\\wsl$\<distribution>`, or at the Linux path typed, and a folder picked
+  there comes back as a Linux path such as `/home/me/proj`. A folder on a
+  Windows drive is kept as it is; WSL opens it as `/mnt/c/...`.
+* An ssh or tls domain, or a sidebar ssh session's: its folders are on another
+  machine, so no dialog opens and the field says to type the directory in.
+* Anything else, including leaving 域 blank for the default domain, is taken
+  to be this machine.
+
 *模板 ▾* beside 命令 drops down the command templates: named commands, so that
 a long one need not be typed again for every session. Pointing at a template,
 or moving onto it with the arrow keys, shows its whole command beside the
@@ -134,17 +145,21 @@ list; choosing it copies the command into the field, where it can still be
 changed. A session keeps its own copy: editing or deleting a template later
 leaves the sessions made from it alone. <kbd>Alt</kbd>+<kbd>↓</kbd> or
 <kbd>F4</kbd> in the field drops the list down too, and <kbd>Esc</kbd> folds
-it up without closing the form.
+it up without closing the form. The templates are read afresh each time the
+list drops down, so one added in another window shows up without reopening
+the form.
 
 Below the templates, *把当前命令存为模板…* saves what is in the field as a new
 template, asking only for its name, and *管理模板…* opens a list of them to add
-(<kbd>Insert</kbd>), edit (<kbd>Enter</kbd> or a double click) and delete
-(<kbd>Delete</kbd>). Names must be unique. Either way the session form comes
-back as it was left, with the list updated.
+(<kbd>Insert</kbd>), edit (<kbd>Enter</kbd> or a double click), delete
+(<kbd>Delete</kbd>) and reorder (*上移* and *下移*, or
+<kbd>Alt</kbd>+<kbd>↑</kbd> and <kbd>Alt</kbd>+<kbd>↓</kbd>). Names must be
+unique. Either way the session form comes back as it was left.
 
 The templates are kept in `command_templates.json` next to `sessions.json`,
-in the order they were added. A file that can't be parsed is preserved as
-`command_templates.json.bad` and the list starts empty.
+in the order they are listed: the order they were added, unless moved since.
+A file that can't be parsed is preserved as `command_templates.json.bad` and
+the list starts empty.
 
 ### The file page
 
