@@ -22,6 +22,10 @@ usually the best available version.
 As features stabilize some brief notes about them will accumulate here.
 
 #### Changed
+* ssh: with the default `libssh` backend, a host's key fingerprint is shown
+  as OpenSSH writes it, `SHA256:` and base64, rather than as hex pairs, so
+  that it can be checked against `ssh-keygen -lf` and what the server's admin
+  gives. The `ssh2` backend already did.
 * The [session sidebar](config/lua/config/session_sidebar_enabled.md), its
   right click menus, the forms and confirmations, the
   [ssh status bar](config/lua/config/ssh_status_bar_enabled.md) and the Feishu
