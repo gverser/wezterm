@@ -1,5 +1,6 @@
 //! What the file page does to the files it shows: over sftp on an ssh
-//! connection, or in a WSL distribution through `\\wsl$`.
+//! connection, or in a WSL distribution -- through `\\wsl$`, or by commands
+//! run there as the session's user.
 //!
 //! Each operation gives the message to show when it fails.
 
@@ -7,13 +8,18 @@ use crate::sessions::wsl::{self, linux_name, WslTarget};
 use crate::sftp::model::{
     display_name, display_path, explain_io_error, explain_sftp_error, FileEntry,
 };
+use crate::sftp::wsl_as;
 use std::path::Path;
 use wezterm_ssh::Sftp;
 
 #[derive(Clone)]
 pub enum Remote {
     Sftp(Sftp),
+    /// A WSL distribution as its default user, through `\\wsl$`.
     Wsl(WslTarget),
+    /// A WSL distribution as the user named, by commands run there (see
+    /// `wsl_as`).
+    WslAs(WslTarget),
 }
 
 fn describe(err: impl std::fmt::Display) -> String {
@@ -25,6 +31,23 @@ fn io(err: std::io::Error) -> String {
 }
 
 impl Remote {
+    /// The page for a WSL distribution: through `\\wsl$`, unless the session
+    /// names a user, which only commands run there can act as.
+    pub fn wsl(target: WslTarget) -> Self {
+        match target.user {
+            Some(_) => Self::WslAs(target),
+            None => Self::Wsl(target),
+        }
+    }
+
+    /// The WSL distribution the page is in, if it is in one.
+    pub fn wsl_target(&self) -> Option<&WslTarget> {
+        match self {
+            Self::Sftp(_) => None,
+            Self::Wsl(target) | Self::WslAs(target) => Some(target),
+        }
+    }
+
     /// The directory the page starts in.
     pub async fn home(&self) -> Result<String, String> {
         match self {
@@ -33,7 +56,7 @@ impl Remote {
                 .await
                 .map(|p| p.to_string())
                 .map_err(describe),
-            Self::Wsl(target) => wsl::home(target).await,
+            Self::Wsl(target) | Self::WslAs(target) => wsl::home(target).await,
         }
     }
 
@@ -44,6 +67,7 @@ impl Remote {
                 let unc = target.windows_path(path);
                 smol::unblock(move || list_wsl_dir(&unc)).await
             }
+            Self::WslAs(target) => wsl_as::list_dir(target, path).await,
         }
     }
 
@@ -55,17 +79,8 @@ impl Remote {
                 let meta = sftp.metadata(path).await.map_err(describe)?;
                 Ok((meta.ty.is_dir(), path.to_string(), meta.size))
             }
-            Self::Wsl(target) => {
-                let (is_dir, to) = wsl::resolve(target, path).await?;
-                let size = match is_dir {
-                    true => None,
-                    false => {
-                        let unc = target.windows_path(&to);
-                        smol::unblock(move || std::fs::metadata(&unc).ok().map(|m| m.len())).await
-                    }
-                };
-                Ok((is_dir, to, size))
-            }
+            // Windows can't follow a link through \\wsl$.
+            Self::Wsl(target) | Self::WslAs(target) => wsl::resolve(target, path).await,
         }
     }
 
@@ -77,6 +92,7 @@ impl Remote {
                 let unc = target.windows_path(path);
                 smol::unblock(move || std::fs::symlink_metadata(&unc).is_ok()).await
             }
+            Self::WslAs(target) => wsl_as::exists(target, path).await,
         }
     }
 
@@ -89,6 +105,7 @@ impl Remote {
                     .await
                     .map_err(io)
             }
+            Self::WslAs(target) => wsl_as::create_dir(target, path).await,
         };
         made.map_err(|err| format!("新建文件夹失败：{err}"))
     }
@@ -96,11 +113,12 @@ impl Remote {
     /// Rename `old` to `new`, refusing if something already has the new
     /// name.
     pub async fn rename(&self, old: &str, new: &str) -> Result<(), String> {
+        let name = || display_name(new.rsplit('/').next().unwrap_or(new)).into_owned();
         match self {
             Self::Sftp(sftp) => crate::sftp::rename_file(sftp, old, new).await,
             Self::Wsl(target) => {
                 let (from, to) = (target.windows_path(old), target.windows_path(new));
-                let name = display_name(new.rsplit('/').next().unwrap_or(new)).into_owned();
+                let name = name();
                 smol::unblock(move || {
                     // Windows would replace it.
                     if std::fs::symlink_metadata(&to).is_ok() {
@@ -110,6 +128,11 @@ impl Remote {
                 })
                 .await
             }
+            Self::WslAs(target) => match wsl_as::rename(target, old, new).await {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(format!("重命名失败：已有同名的「{}」", name())),
+                Err(err) => Err(format!("重命名失败：{err}")),
+            },
         }
     }
 
@@ -147,6 +170,11 @@ impl Remote {
                 })
                 .await
             }
+            Self::WslAs(target) => match wsl_as::remove(target, path, is_dir).await {
+                Ok(()) => Ok(()),
+                Err(wsl_as::Removal::NotEmpty) => Err(not_empty),
+                Err(wsl_as::Removal::Failed(err)) => Err(failed(err)),
+            },
         }
     }
 }

@@ -66,20 +66,32 @@ pub fn command(target: &WslTarget, exec: &[&str]) -> std::process::Command {
 
 /// Run `exec` in `target` and give what it printed, or why it failed.
 pub async fn run(target: &WslTarget, exec: &[&str]) -> Result<String, String> {
+    run_bytes(target, exec).await.map(|out| wsl_text(&out))
+}
+
+/// `run`, giving what was printed as it was printed: for output that isn't
+/// text, or not only text.
+pub async fn run_bytes(target: &WslTarget, exec: &[&str]) -> Result<Vec<u8>, String> {
     let mut cmd = command(target, exec);
     smol::unblock(move || {
         let out =
             config::output_with_timeout(&mut cmd, WSL_TIMEOUT).map_err(|e| format!("{e:#}"))?;
-        if out.status.success() {
-            return Ok(wsl_text(&out.stdout));
+        match out.status.success() {
+            true => Ok(out.stdout),
+            false => Err(failure_said(&out.stderr, out.status)),
         }
-        let said = wsl_text(&out.stderr).trim().to_string();
-        Err(match said.is_empty() {
-            true => format!("wsl.exe 退出码 {:?}", out.status.code()),
-            false => said,
-        })
     })
     .await
+}
+
+/// Why a command that ended with `status` failed: what it wrote to stderr,
+/// else its exit code.
+pub fn failure_said(stderr: &[u8], status: std::process::ExitStatus) -> String {
+    let said = wsl_text(stderr).trim().to_string();
+    match said.is_empty() {
+        true => format!("wsl.exe 退出码 {:?}", status.code()),
+        false => said,
+    }
 }
 
 /// The user's home directory in the distribution.
@@ -91,9 +103,12 @@ pub async fn home(target: &WslTarget) -> Result<String, String> {
     }
 }
 
-/// Where the link at `path` leads: whether to a directory, and the path.
-/// Windows can't follow a link through `\wsl$`.
-pub async fn resolve(target: &WslTarget, path: &str) -> Result<(bool, String), String> {
+/// Where the link at `path` leads: whether to a directory, the path, and a
+/// file's size. Windows can't follow a link through `\wsl$`.
+pub async fn resolve(
+    target: &WslTarget,
+    path: &str,
+) -> Result<(bool, String, Option<u64>), String> {
     let out = run(target, &["sh", "-c", RESOLVE_SCRIPT, "sh", path]).await?;
     parse_resolved(&out).ok_or_else(|| format!("找不到 {path} 指向哪里"))
 }
@@ -260,20 +275,20 @@ pub fn wsl_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).replace('\0', "")
 }
 
-/// The shell script that resolves a link: prints `d` or `f`, then where it
-/// leads.
-pub const RESOLVE_SCRIPT: &str = r#"p=$(readlink -f -- "$1") || exit 1; if [ -d "$p" ]; then echo d; else echo f; fi; printf %s "$p""#;
+/// The shell script that resolves a link: prints `d`, or `f` and the file's
+/// size, then where it leads.
+pub const RESOLVE_SCRIPT: &str = r#"p=$(readlink -f -- "$1") || exit 1; if [ -d "$p" ]; then echo d; else echo "f $(stat -c %s -- "$p" 2>/dev/null)"; fi; printf %s "$p""#;
 
-/// What `RESOLVE_SCRIPT` printed: whether the link leads to a directory, and
-/// the path it leads to.
-pub fn parse_resolved(out: &str) -> Option<(bool, String)> {
+/// What `RESOLVE_SCRIPT` printed: whether the link leads to a directory, the
+/// path it leads to, and a file's size.
+pub fn parse_resolved(out: &str) -> Option<(bool, String, Option<u64>)> {
     let (kind, path) = out.split_once('\n')?;
-    let is_dir = match kind {
-        "d" => true,
-        "f" => false,
+    let (is_dir, size) = match kind.split_once(' ') {
+        None if kind == "d" => (true, None),
+        Some(("f", size)) => (false, size.parse().ok()),
         _ => return None,
     };
-    Some((is_dir, path.to_string())).filter(|(_, p)| p.starts_with('/'))
+    Some((is_dir, path.to_string(), size)).filter(|(_, p, _)| p.starts_with('/'))
 }
 
 #[cfg(test)]
@@ -459,13 +474,18 @@ mod test {
     fn a_resolved_link_says_what_it_leads_to() {
         assert_eq!(
             parse_resolved("d\n/usr/bin"),
-            Some((true, "/usr/bin".to_string()))
+            Some((true, "/usr/bin".to_string(), None))
         );
         assert_eq!(
-            parse_resolved("f\n/usr/lib/os-release"),
-            Some((false, "/usr/lib/os-release".to_string()))
+            parse_resolved("f 382\n/usr/lib/os-release"),
+            Some((false, "/usr/lib/os-release".to_string(), Some(382)))
         );
-        assert_eq!(parse_resolved("f\n"), None);
+        // A size that couldn't be read.
+        assert_eq!(
+            parse_resolved("f \n/a"),
+            Some((false, "/a".to_string(), None))
+        );
+        assert_eq!(parse_resolved("f 1\n"), None);
         assert_eq!(parse_resolved(""), None);
         assert_eq!(parse_resolved("x\n/a"), None);
     }

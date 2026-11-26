@@ -259,6 +259,34 @@ pub fn explain_io_error(err: &std::io::Error) -> String {
     format!("{meaning}（{err}）")
 }
 
+/// What a command run in a WSL distribution said when it failed, as
+/// `explain_io_error` puts a Windows error: what it means, then the reason
+/// the command gave (it is run with LC_ALL=C, so in English). The path the
+/// message names is left out; the page shows where it is.
+pub fn explain_wsl_said(said: &str) -> String {
+    let last = said
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .last()
+        .unwrap_or("");
+    let reason = last.rsplit(": ").next().unwrap_or(last);
+    let meaning = match reason {
+        "Permission denied" => "权限不足",
+        // dash's word for a missing directory on the way to a file.
+        "No such file or directory" | "Directory nonexistent" => "不存在",
+        "File exists" => "已存在",
+        "Directory not empty" => "目录不为空",
+        "Not a directory" => "不是目录",
+        "Is a directory" => "是目录",
+        "Operation not permitted" => "不允许",
+        "Read-only file system" => "只读文件系统",
+        "No space left on device" => "空间不足",
+        _ => return last.to_string(),
+    };
+    format!("{meaning}（{reason}）")
+}
+
 /// A file's size for the list; nothing for directories.
 pub fn display_size(size: Option<u64>) -> String {
     size.map(human_bytes).unwrap_or_default()
@@ -267,6 +295,60 @@ pub fn display_size(size: Option<u64>) -> String {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn what_a_wsl_command_said_reads_as_a_windows_error_does() {
+        assert_eq!(
+            explain_wsl_said("find: '/root': Permission denied\n"),
+            "权限不足（Permission denied）"
+        );
+        assert_eq!(
+            explain_wsl_said("sh: 1: cannot create /root/a: b.txt: Permission denied"),
+            "权限不足（Permission denied）"
+        );
+        assert_eq!(
+            explain_wsl_said("mkdir: cannot create directory '/tmp/x': File exists"),
+            "已存在（File exists）"
+        );
+        assert_eq!(
+            explain_wsl_said("rmdir: failed to remove 'x': Directory not empty"),
+            "目录不为空（Directory not empty）"
+        );
+        assert_eq!(
+            explain_wsl_said("cat: /tmp/nope: No such file or directory\r\n"),
+            "不存在（No such file or directory）"
+        );
+        assert_eq!(
+            explain_wsl_said("/tmp/c:d: Not a directory"),
+            "不是目录（Not a directory）"
+        );
+        assert_eq!(
+            explain_wsl_said("mv: cannot move 'a' to 'b': Read-only file system"),
+            "只读文件系统（Read-only file system）"
+        );
+        assert_eq!(
+            explain_wsl_said("cat: /x: No space left on device"),
+            "空间不足（No space left on device）"
+        );
+        assert_eq!(
+            explain_wsl_said("sh: 1: cannot create /tmp/nope/x: Directory nonexistent"),
+            "不存在（Directory nonexistent）"
+        );
+        assert_eq!(
+            explain_wsl_said("rm: cannot remove 'x': Operation not permitted"),
+            "不允许（Operation not permitted）"
+        );
+        // The last line has the reason.
+        assert_eq!(
+            explain_wsl_said("warning: something\nrm: cannot remove 'x': Is a directory\n"),
+            "是目录（Is a directory）"
+        );
+        // Anything else is shown as it was said.
+        assert_eq!(
+            explain_wsl_said("<3>WSL (12) ERROR: getpwnam(bob) failed 2\n"),
+            "<3>WSL (12) ERROR: getpwnam(bob) failed 2"
+        );
+    }
 
     fn entry(name: &str, is_dir: bool) -> FileEntry {
         FileEntry {

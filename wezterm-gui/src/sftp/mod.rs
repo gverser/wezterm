@@ -14,6 +14,7 @@ mod live_test;
 pub mod model;
 pub mod remote;
 pub mod transfer;
+pub mod wsl_as;
 #[cfg(test)]
 mod wsl_live_test;
 

@@ -4,6 +4,7 @@
 use crate::sessions::monitor_proto::human_bytes;
 use crate::sessions::wsl::{self, WslTarget};
 use crate::sftp::model::{explain_io_error, explain_sftp_error};
+use crate::sftp::wsl_as;
 use mux::domain::DomainId;
 use smol::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use std::collections::VecDeque;
@@ -290,6 +291,71 @@ pub async fn run_wsl_download(
     let unc = target.windows_path(&remote);
     let open = async move { smol::fs::File::open(&unc).await.map_err(wsl_failure) };
     download_from(open, local, cancel, report, wsl_failure).await
+}
+
+/// `run_download` from a WSL distribution, by `cat` run there as the
+/// target's user.
+pub async fn run_wsl_as_download(
+    target: WslTarget,
+    remote: String,
+    local: PathBuf,
+    cancel: Arc<AtomicBool>,
+    report: impl FnMut(u64),
+) -> Result<(), String> {
+    let open = async move { wsl_as::read_file(&target, &remote).map(smol::Unblock::new) };
+    // The reader's own failure is already explained.
+    download_from(open, local, cancel, report, |err| err.to_string()).await
+}
+
+/// `run_upload` into a WSL distribution, by commands run there as the
+/// target's user: the file is written through `cat` to a partial file, then
+/// put in place as `run_wsl_upload` puts it.
+pub async fn run_wsl_as_upload(
+    target: WslTarget,
+    local: PathBuf,
+    remote: String,
+    cancel: Arc<AtomicBool>,
+    mut report: impl FnMut(u64),
+) -> Result<(), String> {
+    let mut src = smol::fs::File::open(&local).await.map_err(io_failure)?;
+    let (existed, dest) = wsl_as::prepare_upload(&target, &remote).await?;
+    let partial = partial_upload_path(&dest);
+
+    let (stdin, writer) = wsl_as::write_file(&target, &partial)?;
+    let mut dst = smol::Unblock::new(stdin);
+    let copied = copy_chunks(
+        &mut src,
+        &mut dst,
+        &cancel,
+        &mut report,
+        io_failure,
+        |err| err.to_string(),
+    )
+    .await;
+    // Closing its input is what lets `cat` finish, cancelled or not.
+    let _ = dst.flush().await;
+    drop(dst.into_inner().await);
+    let finished = smol::unblock(move || writer.finish()).await;
+    let written = match (copied, finished) {
+        (Err(cancelled), _) if cancelled == CANCELLED => Err(cancelled),
+        // Why the far end stopped says more than the broken pipe here.
+        (_, Err(why)) => Err(why),
+        (copied, Ok(())) => copied,
+    };
+    if let Err(err) = written {
+        wsl_as::remove_quietly(&target, &partial).await;
+        return Err(err);
+    }
+    if existed {
+        return wsl::replace_keeping_mode(&target, &partial, &dest)
+            .await
+            .map_err(|err| format!("{err}；上传的文件留在 {partial}"));
+    }
+    if let Err(err) = wsl_as::move_into_place(&target, &partial, &dest).await {
+        wsl_as::remove_quietly(&target, &partial).await;
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Copy what `open` opens to `local`, as `run_download` describes.

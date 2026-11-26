@@ -13,7 +13,8 @@ use crate::sftp::model::{
 };
 use crate::sftp::remote::Remote;
 use crate::sftp::transfer::{
-    run_download, run_upload, run_wsl_download, run_wsl_upload, Direction, TransferJob,
+    run_download, run_upload, run_wsl_as_download, run_wsl_as_upload, run_wsl_download,
+    run_wsl_upload, Direction, TransferJob,
 };
 use crate::sftp::{FilesAction, FilesConn, FilesMenu, FilesMenuAction};
 use crate::termwindow::form::{Field, FormButton, FormModal, FormState};
@@ -125,12 +126,12 @@ impl crate::TermWindow {
     fn files_ensure_conn(&mut self, domain_id: DomainId) -> bool {
         // WSL needs no connection: once open, a page stays.
         if let Some(conn) = self.files.conns.get(&domain_id) {
-            if matches!(conn.remote, Remote::Wsl(_)) {
+            if conn.remote.wsl_target().is_some() {
                 return true;
             }
         }
         if let Some(target) = crate::sessions::wsl::target_of_domain(domain_id) {
-            self.files_open_conn(domain_id, 0, Remote::Wsl(target));
+            self.files_open_conn(domain_id, 0, Remote::wsl(target));
             return true;
         }
         let Some(domain) = remote_ssh_domain(domain_id) else {
@@ -466,7 +467,7 @@ impl crate::TermWindow {
                 let Some(conn) = self.files.conns.get(&domain_id) else {
                     return;
                 };
-                let Remote::Wsl(wsl) = &conn.remote else {
+                let Some(wsl) = conn.remote.wsl_target() else {
                     return;
                 };
                 let (path, select) = match target.and_then(|i| self.files_entry(domain_id, i)) {
@@ -777,6 +778,13 @@ impl crate::TermWindow {
                         Remote::Wsl(target),
                     ) => run_wsl_upload(target, local, path, cancel, report).await,
                     (
+                        Direction::Upload {
+                            local,
+                            remote: path,
+                        },
+                        Remote::WslAs(target),
+                    ) => run_wsl_as_upload(target, local, path, cancel, report).await,
+                    (
                         Direction::Download {
                             remote: path,
                             local,
@@ -790,6 +798,13 @@ impl crate::TermWindow {
                         },
                         Remote::Wsl(target),
                     ) => run_wsl_download(target, path, local, cancel, report).await,
+                    (
+                        Direction::Download {
+                            remote: path,
+                            local,
+                        },
+                        Remote::WslAs(target),
+                    ) => run_wsl_as_download(target, path, local, cancel, report).await,
                 };
                 window.notify(TermWindowNotif::Apply(Box::new(move |tw| {
                     tw.files_transfer_done(id, domain_id, upload, result)
@@ -923,7 +938,7 @@ impl crate::TermWindow {
             .files
             .conns
             .get(&domain_id)
-            .map_or(false, |c| matches!(c.remote, Remote::Wsl(_)));
+            .map_or(false, |c| c.remote.wsl_target().is_some());
         let items = crate::sftp::files_menu_items(entry.as_ref().map(|(_, e)| e), wsl);
         if let Some(conn) = self.files.conns.get_mut(&domain_id) {
             if target.is_some() {
