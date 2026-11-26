@@ -317,6 +317,19 @@ fn move_pane_beside_within_tab(
     Ok(pane)
 }
 
+/// `wslenv`, a WSLENV value, also passing `name` into WSL; unchanged if it
+/// already does, with whatever flags it gives the name there.
+fn wslenv_with(wslenv: &str, name: &str) -> String {
+    let named = wslenv
+        .split(':')
+        .any(|entry| entry.split('/').next() == Some(name));
+    match (named, wslenv.is_empty()) {
+        (true, _) => wslenv.to_string(),
+        (false, true) => name.to_string(),
+        (false, false) => format!("{wslenv}:{name}"),
+    }
+}
+
 pub struct LocalDomain {
     pty_system: Mutex<Box<dyn PtySystem + Send>>,
     id: DomainId,
@@ -441,6 +454,18 @@ impl LocalDomain {
 
             // TODO: process env list and update WLSENV so that they
             // get passed through
+
+            // Inside WSL, the pane's shell carries its id as it does at the
+            // other end of an ssh connection, where the session sidebar's
+            // monitor looks for it to follow the shell's directory.
+            if let Some(pane) = cmd.get_env("WEZTERM_PANE").map(|p| p.to_owned()) {
+                let wslenv = cmd
+                    .get_env("WSLENV")
+                    .map(|v| v.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                cmd.env("WEZTERM_REMOTE_PANE", pane);
+                cmd.env("WSLENV", wslenv_with(&wslenv, "WEZTERM_REMOTE_PANE"));
+            }
 
             cmd.clear_cwd();
             *cmd.get_argv_mut() = argv;
@@ -895,5 +920,37 @@ mod test {
                 Some("root".to_string())
             ))
         );
+    }
+
+    #[test]
+    fn a_wsl_pane_tells_linux_which_pane_it_is() {
+        let wsl = WslDomain {
+            name: "WSL:Ubuntu".to_string(),
+            distribution: Some("Ubuntu".to_string()),
+            username: None,
+            default_cwd: None,
+            default_prog: None,
+        };
+        let domain = LocalDomain::with_wsl(wsl).unwrap();
+        let mut cmd = CommandBuilder::new_default_prog();
+        cmd.env("WEZTERM_PANE", "7");
+        cmd.env("WSLENV", "TERM:COLORTERM");
+        smol::block_on(domain.fixup_command(&mut cmd)).unwrap();
+        assert_eq!(
+            cmd.get_env("WEZTERM_REMOTE_PANE"),
+            Some(std::ffi::OsStr::new("7"))
+        );
+        assert_eq!(
+            cmd.get_env("WSLENV"),
+            Some(std::ffi::OsStr::new("TERM:COLORTERM:WEZTERM_REMOTE_PANE"))
+        );
+    }
+
+    #[test]
+    fn wslenv_gets_a_name_once() {
+        assert_eq!(wslenv_with("", "A"), "A");
+        assert_eq!(wslenv_with("TERM", "A"), "TERM:A");
+        assert_eq!(wslenv_with("TERM:A", "A"), "TERM:A");
+        assert_eq!(wslenv_with("A/u:TERM", "A"), "A/u:TERM");
     }
 }
