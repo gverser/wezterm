@@ -30,10 +30,10 @@ whatever was running under the previous one alive in the background.
 | Click a session | Select it, and switch to it if it is already running |
 | Double click a session | Open it: start it if it isn't running, otherwise add a tab |
 | Click a folder | Expand or collapse it |
-| Right click | 新建会话, 新建 SSH 会话, 新建文件夹, 重命名, 编辑…, 删除 |
+| Right click | 新建会话, 新建 SSH 会话, 新建 WSL 会话 (on Windows), 新建文件夹, 重命名, 编辑…, 删除 |
 | Drag an entry | Move it, and a folder with everything in it: a line marks the gap it will go into, a highlight the folder it will go inside. Below the last entry is the end of the top level. Not while searching |
 | Drag the right edge | Change the sidebar's width |
-| Click `+` in the title row | Drop down 新建会话 and 新建 SSH 会话; click `+` again to close it. Either one adds at the top level |
+| Click `+` in the title row | Drop down 新建会话, 新建 SSH 会话 and, on Windows, 新建 WSL 会话; click `+` again to close it. Each adds at the top level |
 | Click the new-folder button in the title row | Add a folder at the top level, as from the right click menu |
 | Click the `‹` chevron in the title row | Collapse the sidebar to its tab column; a page tab opens it again |
 | Click a page tab | Switch to that page; on the page already showing, collapse; while collapsed, open on that page |
@@ -130,6 +130,32 @@ machine as it is. Keep it private. Deleting an entry deletes its details too.
 
 Tabs opened from an ssh entry also get the
 [ssh status bar](ssh_status_bar_enabled.md).
+
+### WSL sessions
+
+On Windows, *新建 WSL 会话* opens a form for a session in a WSL
+distribution: its name, the distribution, the user to log in as, the
+directory and the command. It runs `wsl.exe` on this machine, as the WSL
+domains do, so nothing needs to be installed or running in the distribution,
+and a stopped one is started.
+
+* *选择 ▾* beside 发行版 drops down the distributions installed, the default
+  one first, which a new session starts on. A distribution that isn't
+  installed is refused.
+* A blank 用户 logs in as the distribution's default user; one named, such as
+  `root`, logs in as that user.
+* A blank 目录 starts in the user's home directory. *浏览…* opens the folder
+  dialog inside the distribution, as for a WSL domain below.
+* 命令 is as in any other session's form, templates included; blank runs the
+  user's shell.
+* A blank 名称 names the entry after the distribution.
+
+The entry runs in the domain `WSL:<distribution>`, or
+`WSL:<distribution>@<user>` with a user named, which the sidebar makes when
+the entry opens if the config has no domain of that name. Its other settings,
+such as `default_prog`, come from the config's WSL domain for the same
+distribution. *编辑…* opens this form for any entry whose domain is named so,
+including one made earlier as a plain session with 域 `WSL:Ubuntu`.
 
 ### Directory and command templates
 

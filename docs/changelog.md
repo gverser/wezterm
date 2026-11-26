@@ -96,6 +96,10 @@ As features stabilize some brief notes about them will accumulate here.
   easier to spot the remaining candidates. Thanks to @mr-felixoid and @bew! #7752
 
 #### New
+* The [session sidebar](config/lua/config/session_sidebar_enabled.md#wsl-sessions)
+  has *新建 WSL 会话* on Windows: a session in a WSL distribution, picked from
+  the ones installed, logging in as its default user or one named, without
+  setting up a WSL domain or sshd.
 * Command templates in the [session
   sidebar](config/lua/config/session_sidebar_enabled.md#directory-and-command-templates):
   the session form's 命令 field drops down saved, named commands, showing each
