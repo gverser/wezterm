@@ -148,12 +148,14 @@ impl crate::sessioninner::SessionInner {
                 }],
                 reply,
             }))
-            .unwrap();
+            .map_err(|err| libssh_rs::Error::Fatal(format!("询问登录信息失败：{err}")))?;
 
-            let mut answers = smol::block_on(answers.recv())
-                .context("waiting for authentication answers from user")
-                .unwrap();
-            Ok(answers.remove(0))
+            // A question dropped unanswered is a login given up, not a bug:
+            // the asker may have been closed, or have nothing to say.
+            smol::block_on(answers.recv())
+                .ok()
+                .and_then(|answers| answers.into_iter().next())
+                .ok_or_else(|| libssh_rs::Error::Fatal("没有得到回答，登录已取消".to_string()))
         });
 
         use libssh_rs::{AuthMethods, AuthStatus};
@@ -230,12 +232,15 @@ impl crate::sessioninner::SessionInner {
                         }],
                         reply,
                     }))
-                    .unwrap();
+                    .context("sending Authenticate request to user")?;
 
-                let mut answers = smol::block_on(answers.recv())
-                    .context("waiting for authentication answers from user")
-                    .unwrap();
-                let pw = answers.remove(0);
+                // Unanswered: the login was given up.
+                let Some(pw) = smol::block_on(answers.recv())
+                    .ok()
+                    .and_then(|answers| answers.into_iter().next())
+                else {
+                    anyhow::bail!("没有得到密码，登录已取消");
+                };
 
                 match sess.userauth_password(None, Some(&pw))? {
                     AuthStatus::Success => return Ok(()),
