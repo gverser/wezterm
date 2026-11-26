@@ -91,6 +91,16 @@ doesn't answer within 10 seconds, a refused connection or a failed login ends
 with **连接失败：** and the reason, and the tab stays open with
 **⚠️ SSH 连接失败，再次打开这个会话会重试。** at the bottom.
 
+*测试连接* at the bottom of the form tries what the form holds before it is
+saved: it connects, logs in once and hangs up, opening no terminal, and says
+under the buttons how it went: **连接成功：user@host:port 登录通过**, or
+**测试失败：** and why -- the host can't be reached, the password or the key
+was refused, or the key has a passphrase, which only the terminal can ask for.
+A password is tried once and never again, as repeating a wrong one is how
+accounts get locked. A host not trusted yet is asked about first, as when
+connecting, and trusting it adds it to `known_hosts`. The result goes once
+the form is changed, since it was about what the form held.
+
 The connection sends a keepalive every 30 seconds, so one that has dropped
 (wifi, VPN, sleep, the server going away) is noticed even while nobody is
 typing. With the default `libssh` backend on Windows or Linux, when nothing
@@ -123,7 +133,13 @@ Tabs opened from an ssh entry also get the
 
 ### Directory and command templates
 
-In the form of a session that isn't an ssh one, *浏览…* beside 目录 opens the
+In the form of a session that isn't an ssh one, *选择 ▾* beside 域 drops down
+the domains there are: 默认, which leaves the field blank for the default
+domain, then local and the rest by name -- WSL distributions, ssh domains and
+so on, though not the ones the sidebar's own ssh entries run in. A form naming
+a domain there is none of isn't saved; 域 says there is no such domain.
+
+*浏览…* beside 目录 opens the
 system's folder dialog, starting at the folder already typed there, and puts
 the folder picked into the field. The button is only there on Windows.
 
@@ -147,7 +163,8 @@ leaves the sessions made from it alone. <kbd>Alt</kbd>+<kbd>↓</kbd> or
 <kbd>F4</kbd> in the field drops the list down too, and <kbd>Esc</kbd> folds
 it up without closing the form. The templates are read afresh each time the
 list drops down, so one added in another window shows up without reopening
-the form.
+the form. More than ten are shown ten at a time, with which ones under them;
+the mouse wheel or the arrow keys bring the rest into view.
 
 Below the templates, *把当前命令存为模板…* saves what is in the field as a new
 template, asking only for its name, and *管理模板…* opens a list of them to add

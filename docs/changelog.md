@@ -99,6 +99,11 @@ As features stabilize some brief notes about them will accumulate here.
   *管理模板…* adds, edits, deletes and reorders them. *浏览…* beside 目录
   picks the directory in the system's folder dialog (Windows), inside the
   distribution for a WSL domain.
+* [Session sidebar](config/lua/config/session_sidebar_enabled.md#ssh-sessions):
+  *测试连接* in the ssh session form connects and logs in once with what the
+  form holds and says how it went, before anything is saved. The session
+  form's 域 drops down the domains there are, and a domain there is none of
+  is refused on saving.
 * Session sidebar: an optional tree of saved sessions down the left edge of the
   window, enabled with
   [session_sidebar_enabled](config/lua/config/session_sidebar_enabled.md) and
