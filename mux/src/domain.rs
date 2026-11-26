@@ -457,14 +457,18 @@ impl LocalDomain {
 
             // Inside WSL, the pane's shell carries its id as it does at the
             // other end of an ssh connection, where the session sidebar's
-            // monitor looks for it to follow the shell's directory.
+            // monitor looks for it to follow the shell's directory. Every
+            // wezterm process numbers its panes from 0, so the shell also
+            // carries the id of the process that numbered this one.
             if let Some(pane) = cmd.get_env("WEZTERM_PANE").map(|p| p.to_owned()) {
                 let wslenv = cmd
                     .get_env("WSLENV")
                     .map(|v| v.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 cmd.env("WEZTERM_REMOTE_PANE", pane);
-                cmd.env("WSLENV", wslenv_with(&wslenv, "WEZTERM_REMOTE_PANE"));
+                cmd.env("WEZTERM_PANE_OWNER_PID", std::process::id().to_string());
+                let wslenv = wslenv_with(&wslenv, "WEZTERM_REMOTE_PANE");
+                cmd.env("WSLENV", wslenv_with(&wslenv, "WEZTERM_PANE_OWNER_PID"));
             }
 
             cmd.clear_cwd();
@@ -942,7 +946,37 @@ mod test {
         );
         assert_eq!(
             cmd.get_env("WSLENV"),
-            Some(std::ffi::OsStr::new("TERM:COLORTERM:WEZTERM_REMOTE_PANE"))
+            Some(std::ffi::OsStr::new(
+                "TERM:COLORTERM:WEZTERM_REMOTE_PANE:WEZTERM_PANE_OWNER_PID"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_wsl_pane_says_which_wezterm_process_numbered_it() {
+        let wsl = WslDomain {
+            name: "WSL:Ubuntu".to_string(),
+            distribution: Some("Ubuntu".to_string()),
+            username: None,
+            default_cwd: None,
+            default_prog: None,
+        };
+        let domain = LocalDomain::with_wsl(wsl).unwrap();
+        let mut cmd = CommandBuilder::new_default_prog();
+        cmd.env("WEZTERM_PANE", "7");
+        cmd.env("WSLENV", "TERM");
+        smol::block_on(domain.fixup_command(&mut cmd)).unwrap();
+        // Another wezterm process has a pane 7 too.
+        let pid = std::process::id().to_string();
+        assert_eq!(
+            cmd.get_env("WEZTERM_PANE_OWNER_PID"),
+            Some(std::ffi::OsStr::new(&pid))
+        );
+        assert_eq!(
+            cmd.get_env("WSLENV"),
+            Some(std::ffi::OsStr::new(
+                "TERM:WEZTERM_REMOTE_PANE:WEZTERM_PANE_OWNER_PID"
+            ))
         );
     }
 
