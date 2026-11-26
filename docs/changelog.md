@@ -104,8 +104,12 @@ As features stabilize some brief notes about them will accumulate here.
   also browses a WSL pane's distribution, through `\\wsl$`, and follows its
   shell's directory: upload, download, new folder, rename and delete work as
   over sftp. A WSL pane's shell now has `WEZTERM_REMOTE_PANE` set to its pane
-  id. *在资源管理器中打开*, on a WSL session in the session tree and on the
-  file page, shows the folder in Explorer.
+  id, and `WEZTERM_PANE_OWNER_PID` set to the wezterm process's id, so that
+  two wezterm GUIs' panes with the same id are told apart. A session that
+  names its user, such as root, is browsed as that user, by commands run in
+  the distribution. *在资源管理器中打开*, on a WSL session in the session tree
+  and on the file page, shows the folder in Explorer. WSL panes have the
+  [status bar](config/lua/config/ssh_status_bar_enabled.md) too.
 * Command templates in the [session
   sidebar](config/lua/config/session_sidebar_enabled.md#directory-and-command-templates):
   the session form's 命令 field drops down saved, named commands, showing each

@@ -157,6 +157,9 @@ such as `default_prog`, come from the config's WSL domain for the same
 distribution. *编辑…* opens this form for any entry whose domain is named so,
 including one made earlier as a plain session with 域 `WSL:Ubuntu`.
 
+Its tabs get the [status bar](ssh_status_bar_enabled.md) too, with the
+distribution's figures.
+
 *在资源管理器中打开*, in the right click menu of an entry that runs in WSL,
 shows in Explorer the folder its terminal is in: the directory its shell has
 `cd`ed to, found as the [file page](#wsl-panes-on-the-file-page) finds it,
@@ -247,12 +250,21 @@ sshd: it reads and writes the files from Windows through
 `/mnt/c/Users/me`, on the drive itself. Paths are shown and typed as Linux
 paths. The home directory is the session's user's. Following the terminal
 works as it does over ssh: the pane's shell carries its id
-(`WEZTERM_REMOTE_PANE`, passed in through `WSLENV`), and a small script that
-`wsl.exe` runs in the distribution reports its directory.
+(`WEZTERM_REMOTE_PANE`) and that of the wezterm process it belongs to
+(`WEZTERM_PANE_OWNER_PID`), both passed in through `WSLENV`, and a small
+script that `wsl.exe` runs in the distribution reports its directory. The
+process id keeps two wezterm windows' panes apart when they run as separate
+processes, each numbering its panes from 0.
 
-* Windows reaches `\\wsl$` as the distribution's default user, whichever
-  user the session logs in as, so a directory only another user may read,
-  such as `/root` for a session as root, is refused with 权限不足.
+* `\\wsl$` only ever acts as the distribution's default user. So for a
+  session that names its user, such as `root`, the page instead has
+  `wsl.exe` run commands in the distribution as that user -- `find` to list,
+  `cat` to download and upload, `mkdir`, `mv`, `rm` and `rmdir` -- and works
+  as that user would: `/root` opens for a session as root, and what it
+  makes belongs to root. Listing uses `find -printf`, which GNU `find` has,
+  as in Ubuntu or Debian.
+  *在资源管理器中打开* still goes through `\\wsl$`, so Explorer can't open a
+  folder only that user may read.
 * Windows can't follow a link there; double clicking one asks the
   distribution where it leads and goes there, or downloads that file.
 * Uploading over an existing file keeps its mode, and its owner where the
