@@ -242,6 +242,23 @@ pub fn explain_sftp_error(text: &str) -> String {
     format!("{meaning}（{text}）")
 }
 
+/// A Windows file error, as one reading a WSL distribution through
+/// `\wsl$` gets: what it means, then the system's own words.
+pub fn explain_io_error(err: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+    // ERROR_DIR_NOT_EMPTY and ERROR_DIRECTORY have no ErrorKind before Rust
+    // 1.83, past our MSRV.
+    let meaning = match (err.raw_os_error(), err.kind()) {
+        (Some(145), _) => "目录不为空",
+        (Some(267), _) => "不是目录",
+        (_, ErrorKind::NotFound) => "不存在",
+        (_, ErrorKind::PermissionDenied) => "权限不足",
+        (_, ErrorKind::AlreadyExists) => "已存在",
+        _ => return err.to_string(),
+    };
+    format!("{meaning}（{err}）")
+}
+
 /// A file's size for the list; nothing for directories.
 pub fn display_size(size: Option<u64>) -> String {
     size.map(human_bytes).unwrap_or_default()
@@ -443,5 +460,26 @@ mod test {
         assert_eq!(display_size(None), "");
         assert_eq!(display_size(Some(512)), "512B");
         assert_eq!(display_size(Some(2202009)), "2.1M");
+    }
+
+    #[test]
+    fn a_windows_file_error_says_what_it_means() {
+        use std::io::{Error, ErrorKind};
+        let raw = |code: i32| Error::from_raw_os_error(code);
+        let said = |e: &Error| e.to_string();
+        let e = raw(3);
+        assert_eq!(explain_io_error(&e), format!("不存在（{}）", said(&e)));
+        let e = raw(2);
+        assert_eq!(explain_io_error(&e), format!("不存在（{}）", said(&e)));
+        let e = raw(5);
+        assert_eq!(explain_io_error(&e), format!("权限不足（{}）", said(&e)));
+        let e = raw(145);
+        assert_eq!(explain_io_error(&e), format!("目录不为空（{}）", said(&e)));
+        let e = raw(267);
+        assert_eq!(explain_io_error(&e), format!("不是目录（{}）", said(&e)));
+        let e = raw(183);
+        assert_eq!(explain_io_error(&e), format!("已存在（{}）", said(&e)));
+        let e = Error::new(ErrorKind::Other, "boom");
+        assert_eq!(explain_io_error(&e), "boom");
     }
 }

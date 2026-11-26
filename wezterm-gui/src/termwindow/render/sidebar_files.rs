@@ -158,7 +158,7 @@ impl crate::TermWindow {
                 let hint = if self.files_target().is_some() {
                     "正在连接…"
                 } else {
-                    "当前窗格不是 SSH 会话"
+                    "当前窗格不是 SSH 或 WSL 会话"
                 };
                 children.push(self.sidebar_hint_element(hint, font, width, pad));
             }

@@ -19,7 +19,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::time::{Duration, Instant};
-use wezterm_ssh::{ChildKiller, FileDescriptor, SshChildProcess};
+use wezterm_ssh::{ChildKiller, SshChildProcess};
 
 /// How long a failed channel waits before it is opened again.
 const RESTART_AFTER: Duration = Duration::from_secs(30);
@@ -184,16 +184,35 @@ struct Monitor {
     cwds: HashMap<PaneId, String>,
     computer: StatusComputer,
     /// Held for as long as the channel should live: dropping it sends EOF,
-    /// which closes the channel.
-    stdin: Option<FileDescriptor>,
-    child: Option<SshChildProcess>,
+    /// which closes an ssh channel.
+    stdin: Option<Box<dyn Write>>,
+    child: Option<MonitorChild>,
+}
+
+/// What runs the script, kept so as to end it.
+enum MonitorChild {
+    /// An exec channel on the ssh connection.
+    Ssh(SshChildProcess),
+    /// wsl.exe running it in the distribution, with what wsl.exe started.
+    Wsl(config::ProcessTree),
+}
+
+impl MonitorChild {
+    fn kill(&mut self) {
+        match self {
+            Self::Ssh(child) => {
+                let _ = child.kill();
+            }
+            Self::Wsl(tree) => tree.kill(),
+        }
+    }
 }
 
 impl Drop for Monitor {
     fn drop(&mut self) {
         self.stdin.take();
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
+            child.kill();
         }
     }
 }
@@ -254,7 +273,7 @@ fn spawn_ticker(domain_id: DomainId, instance: u64) {
                     }
                 }
                 Tick::Fail => {
-                    log::warn!("ssh monitor for domain {domain_id}: nothing for {DATA_TIMEOUT:?}");
+                    log::warn!("monitor for domain {domain_id}: nothing for {DATA_TIMEOUT:?}");
                     let channel = MONITORS.with(|m| {
                         m.borrow_mut()
                             .get_mut(&domain_id)
@@ -264,7 +283,7 @@ fn spawn_ticker(domain_id: DomainId, instance: u64) {
                     if let Some((stdin, child)) = channel {
                         drop(stdin);
                         if let Some(mut child) = child {
-                            let _ = child.kill();
+                            child.kill();
                         }
                     }
                     set_state(domain_id, instance, MonitorState::Failed);
@@ -276,9 +295,11 @@ fn spawn_ticker(domain_id: DomainId, instance: u64) {
 }
 
 /// Start the channel for this domain's connection if it is authenticated and
-/// none is running for it yet. Cheap to call on every paint.
+/// none is running for it yet; for a WSL domain, the script in the
+/// distribution. Cheap to call on every paint.
 pub fn ensure_monitor(domain_id: DomainId) {
     let Some(domain) = remote_ssh_domain(domain_id) else {
+        ensure_wsl_monitor(domain_id);
         return;
     };
     let Some(ssh) = domain.downcast_ref::<RemoteSshDomain>() else {
@@ -301,6 +322,103 @@ pub fn ensure_monitor(domain_id: DomainId) {
     let Some((generation, session)) = ssh.authenticated_session() else {
         return;
     };
+    let instance = start_monitor(domain_id, generation);
+
+    promise::spawn::spawn(async move {
+        let exec = match session.exec("sh -s", None).await {
+            Ok(exec) => exec,
+            Err(err) => {
+                log::error!("ssh monitor for domain {domain_id}: exec failed: {err:#}");
+                set_state(domain_id, instance, MonitorState::Failed);
+                return;
+            }
+        };
+        let wezterm_ssh::ExecResult {
+            mut stdin,
+            stdout,
+            stderr,
+            child,
+        } = exec;
+        if let Err(err) = stdin.write_all(MONITOR_SCRIPT.as_bytes()) {
+            log::error!("ssh monitor for domain {domain_id}: sending script: {err:#}");
+            set_state(domain_id, instance, MonitorState::Failed);
+            return;
+        }
+
+        if !store_channel(
+            domain_id,
+            instance,
+            Box::new(stdin),
+            MonitorChild::Ssh(child),
+        ) {
+            // Pruned while we were opening it; dropping stdin closes it.
+            return;
+        }
+        read_frames(domain_id, instance, stdout, stderr);
+    })
+    .detach();
+}
+
+/// The monitor of a WSL domain: the same script, run by wsl.exe in the
+/// distribution as the domain's user. With no sshd to start from, it reports
+/// every shell there carrying a pane id (see `LocalDomain::fixup_command`).
+fn ensure_wsl_monitor(domain_id: DomainId) {
+    let existing = MONITORS.with(|m| m.borrow().get(&domain_id).map(|m| (m.state, m.failed_at)));
+    if let Some((state, failed_at)) = existing {
+        if !may_restart(state, failed_at, Instant::now()) {
+            return;
+        }
+    }
+    let Some(target) = crate::sessions::wsl::target_of_domain(domain_id) else {
+        return;
+    };
+    let instance = start_monitor(domain_id, 0);
+
+    let mut cmd = crate::sessions::wsl::command(&target, &monitor_exec());
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut tree = match config::ProcessTree::spawn(&mut cmd) {
+        Ok(tree) => tree,
+        Err(err) => {
+            log::error!("WSL monitor for domain {domain_id}: starting wsl.exe: {err:#}");
+            set_state(domain_id, instance, MonitorState::Failed);
+            return;
+        }
+    };
+    let (Some(mut stdin), Some(stdout), Some(stderr)) = (
+        tree.child.stdin.take(),
+        tree.child.stdout.take(),
+        tree.child.stderr.take(),
+    ) else {
+        tree.kill();
+        set_state(domain_id, instance, MonitorState::Failed);
+        return;
+    };
+    // Smaller than a pipe holds, so this doesn't wait for the distribution
+    // to start.
+    if let Err(err) = stdin.write_all(MONITOR_SCRIPT.as_bytes()) {
+        log::error!("WSL monitor for domain {domain_id}: sending script: {err:#}");
+        tree.kill();
+        set_state(domain_id, instance, MonitorState::Failed);
+        return;
+    }
+    store_channel(
+        domain_id,
+        instance,
+        Box::new(stdin),
+        MonitorChild::Wsl(tree),
+    );
+    read_frames(domain_id, instance, stdout, stderr);
+}
+
+/// What wsl.exe runs for the monitor: a shell reading the script.
+fn monitor_exec() -> [&'static str; 2] {
+    ["sh", "-s"]
+}
+
+/// A new monitor for `domain_id`, starting, with its ticker; its instance.
+fn start_monitor(domain_id: DomainId, generation: u64) -> u64 {
     let instance = NEXT_INSTANCE.with(|n| {
         n.set(n.get() + 1);
         n.get()
@@ -325,72 +443,64 @@ pub fn ensure_monitor(domain_id: DomainId) {
     });
 
     spawn_ticker(domain_id, instance);
+    instance
+}
 
-    promise::spawn::spawn(async move {
-        let exec = match session.exec("sh -s", None).await {
-            Ok(exec) => exec,
-            Err(err) => {
-                log::error!("ssh monitor for domain {domain_id}: exec failed: {err:#}");
-                set_state(domain_id, instance, MonitorState::Failed);
-                return;
-            }
-        };
-        let wezterm_ssh::ExecResult {
-            mut stdin,
-            stdout,
-            mut stderr,
-            child,
-        } = exec;
-        if let Err(err) = stdin.write_all(MONITOR_SCRIPT.as_bytes()) {
-            log::error!("ssh monitor for domain {domain_id}: sending script: {err:#}");
-            set_state(domain_id, instance, MonitorState::Failed);
-            return;
+/// Keep the running script's stdin and child on monitor `instance`; false
+/// if it has gone meanwhile.
+fn store_channel(
+    domain_id: DomainId,
+    instance: u64,
+    stdin: Box<dyn Write>,
+    child: MonitorChild,
+) -> bool {
+    MONITORS.with(|m| match m.borrow_mut().get_mut(&domain_id) {
+        Some(mon) if mon.instance == instance => {
+            mon.stdin = Some(stdin);
+            mon.child = Some(child);
+            true
         }
-
-        let stored = MONITORS.with(|m| match m.borrow_mut().get_mut(&domain_id) {
-            Some(mon) if mon.instance == instance => {
-                mon.stdin = Some(stdin);
-                mon.child = Some(child);
-                true
-            }
-            _ => false,
-        });
-        if !stored {
-            // Pruned while we were opening it; dropping stdin closes it.
-            return;
-        }
-
-        // Keep stderr drained so that a chatty error can't stall the channel.
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 1024];
-            while matches!(stderr.read(&mut buf), Ok(n) if n > 0) {}
-        });
-
-        std::thread::spawn(move || {
-            let mut parser = FrameParser::default();
-            for line in lossy_lines(BufReader::new(stdout)) {
-                if let Some(event) = parser.feed_line(&line) {
-                    promise::spawn::spawn_into_main_thread(async move {
-                        apply_event(domain_id, instance, event);
-                    })
-                    .detach();
-                }
-            }
-            promise::spawn::spawn_into_main_thread(async move {
-                let unsupported = MONITORS.with(|m| {
-                    m.borrow()
-                        .get(&domain_id)
-                        .map(|m| m.state == MonitorState::Unsupported)
-                        .unwrap_or(false)
-                });
-                if !unsupported {
-                    set_state(domain_id, instance, MonitorState::Failed);
-                }
-            })
-            .detach();
-        });
+        _ => false,
     })
-    .detach();
+}
+
+/// Read the script's frames on threads of their own, applying each on the
+/// main thread; at the end, the monitor has failed.
+fn read_frames(
+    domain_id: DomainId,
+    instance: u64,
+    stdout: impl Read + Send + 'static,
+    mut stderr: impl Read + Send + 'static,
+) {
+    // Keep stderr drained so that a chatty error can't stall the channel.
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 1024];
+        while matches!(stderr.read(&mut buf), Ok(n) if n > 0) {}
+    });
+
+    std::thread::spawn(move || {
+        let mut parser = FrameParser::default();
+        for line in lossy_lines(BufReader::new(stdout)) {
+            if let Some(event) = parser.feed_line(&line) {
+                promise::spawn::spawn_into_main_thread(async move {
+                    apply_event(domain_id, instance, event);
+                })
+                .detach();
+            }
+        }
+        promise::spawn::spawn_into_main_thread(async move {
+            let unsupported = MONITORS.with(|m| {
+                m.borrow()
+                    .get(&domain_id)
+                    .map(|m| m.state == MonitorState::Unsupported)
+                    .unwrap_or(false)
+            });
+            if !unsupported {
+                set_state(domain_id, instance, MonitorState::Failed);
+            }
+        })
+        .detach();
+    });
 }
 
 fn set_state(domain_id: DomainId, instance: u64, state: MonitorState) {

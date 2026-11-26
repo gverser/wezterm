@@ -16,6 +16,7 @@ pub mod monitor;
 pub mod monitor_proto;
 pub mod ssh;
 pub mod ssh_probe;
+pub mod wsl;
 
 use std::ops::Range;
 

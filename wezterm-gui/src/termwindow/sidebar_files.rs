@@ -5,13 +5,16 @@
 
 use crate::sessions::monitor::{cwd_generation, ensure_monitor, pane_cwd};
 use crate::sessions::ssh::{remote_ssh_domain, ssh_domain_of_pane};
-use crate::sessions::{clamp_scroll, forms, NodeId, SidebarPage};
+use crate::sessions::{clamp_scroll, forms, SidebarPage};
 use crate::sftp::dialogs::{pick_open_files, pick_save_file};
 use crate::sftp::model::{
-    check_file_name, explain_sftp_error, follow_target, remote_join, remote_parent,
-    resolve_path_input, sort_entries, FileEntry,
+    check_file_name, follow_target, remote_join, remote_parent, resolve_path_input, sort_entries,
+    FileEntry,
 };
-use crate::sftp::transfer::{run_download, run_upload, Direction, TransferJob};
+use crate::sftp::remote::Remote;
+use crate::sftp::transfer::{
+    run_download, run_upload, run_wsl_download, run_wsl_upload, Direction, TransferJob,
+};
 use crate::sftp::{FilesAction, FilesConn, FilesMenu, FilesMenuAction};
 use crate::termwindow::form::{Field, FormButton, FormModal, FormState};
 use crate::termwindow::sidebar::SidebarFocus;
@@ -24,7 +27,6 @@ use mux::ssh::RemoteSshDomain;
 use std::future::Future;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use wezterm_ssh::{Sftp, SftpChannelError};
 use wezterm_term::{KeyCode, KeyModifiers};
 
 /// Rows above the list: the path bar, the buttons, the follow checkbox.
@@ -36,10 +38,6 @@ const MAX_TRANSFER_LINES: usize = 3;
 /// How often a transfer's progress redraws the page. Each one rebuilds the
 /// whole sidebar, and twice a second is plenty for a byte count and a rate.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
-
-fn describe(err: impl std::fmt::Display) -> String {
-    explain_sftp_error(&err.to_string())
-}
 
 fn name_errors(state: &FormState) -> Vec<(usize, String)> {
     match check_file_name(state.value("名称")) {
@@ -64,17 +62,20 @@ impl crate::TermWindow {
         self.sidebar_is_expanded() && self.sidebar.page == SidebarPage::Files
     }
 
-    /// The sidebar ssh session, connection and pane the page is about: those
-    /// of the active pane, when it is one.
-    pub fn files_target(&self) -> Option<(NodeId, DomainId, PaneId)> {
+    /// The domain and pane the page is about: those of the active pane, when
+    /// it is a sidebar ssh session's or one in WSL.
+    pub fn files_target(&self) -> Option<(DomainId, PaneId)> {
         let pane = self.get_active_pane_no_overlay()?;
-        let (node, domain) = ssh_domain_of_pane(&*pane)?;
-        Some((node, domain, pane.pane_id()))
+        let domain_id = pane.domain_id();
+        let has_files = self.files.conns.contains_key(&domain_id)
+            || ssh_domain_of_pane(&*pane).is_some()
+            || crate::sessions::wsl::target_of_domain(domain_id).is_some();
+        has_files.then(|| (domain_id, pane.pane_id()))
     }
 
     /// The page's state for the connection it is showing.
     pub fn files_conn(&self) -> Option<&FilesConn> {
-        let (_, domain_id, _) = self.files_target()?;
+        let (domain_id, _) = self.files_target()?;
         self.files.conns.get(&domain_id)
     }
 
@@ -122,6 +123,16 @@ impl crate::TermWindow {
     /// on first use and after a reconnect. False while the connection is not
     /// up.
     fn files_ensure_conn(&mut self, domain_id: DomainId) -> bool {
+        // WSL needs no connection: once open, a page stays.
+        if let Some(conn) = self.files.conns.get(&domain_id) {
+            if matches!(conn.remote, Remote::Wsl(_)) {
+                return true;
+            }
+        }
+        if let Some(target) = crate::sessions::wsl::target_of_domain(domain_id) {
+            self.files_open_conn(domain_id, 0, Remote::Wsl(target));
+            return true;
+        }
         let Some(domain) = remote_ssh_domain(domain_id) else {
             return false;
         };
@@ -137,19 +148,24 @@ impl crate::TermWindow {
         let Some((generation, session)) = ssh.authenticated_session() else {
             return false;
         };
+        self.files_open_conn(domain_id, generation, Remote::Sftp(session.sftp()));
+        true
+    }
 
+    /// Start a page for `domain_id`, in the home directory, keeping whether
+    /// it followed the terminal.
+    fn files_open_conn(&mut self, domain_id: DomainId, generation: u64, remote: Remote) {
         let follow = self
             .files
             .conns
             .get(&domain_id)
             .map(|c| c.follow)
             .unwrap_or(true);
-        let sftp = session.sftp();
         self.files.conns.insert(
             domain_id,
             FilesConn {
                 generation,
-                sftp: sftp.clone(),
+                remote: remote.clone(),
                 cwd: String::new(),
                 home: None,
                 entries: vec![],
@@ -169,16 +185,10 @@ impl crate::TermWindow {
         self.files_spawn(
             domain_id,
             generation,
-            async move {
-                sftp.canonicalize(".")
-                    .await
-                    .map(|p| p.to_string())
-                    .map_err(describe)
-            },
+            async move { remote.home().await },
             move |tw, result| tw.files_home_found(domain_id, result),
         );
         self.files_changed();
-        true
     }
 
     /// Run `fut` on the main thread's executor and hand its result to `done`
@@ -207,7 +217,7 @@ impl crate::TermWindow {
 
     /// Run an operation that changes the directory, then list it again; a
     /// failure is shown above the list.
-    fn files_run<Fut>(&mut self, domain_id: DomainId, op: impl FnOnce(Sftp) -> Fut)
+    fn files_run<Fut>(&mut self, domain_id: DomainId, op: impl FnOnce(Remote) -> Fut)
     where
         Fut: Future<Output = Result<(), String>> + 'static,
     {
@@ -215,7 +225,7 @@ impl crate::TermWindow {
             return;
         };
         let generation = conn.generation;
-        let fut = op(conn.sftp.clone());
+        let fut = op(conn.remote.clone());
         self.files_spawn(domain_id, generation, fut, move |tw, result| {
             if let Some(conn) = tw.files.conns.get_mut(&domain_id) {
                 conn.notice = result.err();
@@ -250,7 +260,7 @@ impl crate::TermWindow {
 
     /// Show `dir` on the page of the active pane's connection.
     pub fn files_navigate(&mut self, dir: String) {
-        if let Some((_, domain_id, _)) = self.files_target() {
+        if let Some((domain_id, _)) = self.files_target() {
             self.files_navigate_in(domain_id, dir);
         }
     }
@@ -273,11 +283,11 @@ impl crate::TermWindow {
         conn.listing_seq += 1;
         let seq = conn.listing_seq;
         let generation = conn.generation;
-        let sftp = conn.sftp.clone();
+        let remote = conn.remote.clone();
         self.files_spawn(
             domain_id,
             generation,
-            async move { crate::sftp::list_dir(&sftp, &dir).await },
+            async move { remote.list_dir(&dir).await },
             move |tw, result| tw.files_listing_done(domain_id, seq, result),
         );
         self.files_changed();
@@ -319,7 +329,7 @@ impl crate::TermWindow {
     }
 
     pub fn files_refresh(&mut self) {
-        if let Some((_, domain_id, _)) = self.files_target() {
+        if let Some((domain_id, _)) = self.files_target() {
             self.files_refresh_in(domain_id);
         }
     }
@@ -343,7 +353,7 @@ impl crate::TermWindow {
             return;
         }
         let target = self.files_target();
-        let Some((_, domain_id, pane_id)) = target else {
+        let Some((domain_id, pane_id)) = target else {
             let seen = (cwd_generation(), None);
             if self.files.follow_seen != Some(seen) {
                 self.files.follow_seen = Some(seen);
@@ -399,7 +409,7 @@ impl crate::TermWindow {
             self.files_changed();
             return;
         }
-        let Some((_, domain_id, _)) = self.files_target() else {
+        let Some((domain_id, _)) = self.files_target() else {
             return;
         };
         let Some(conn) = self.files.conns.get(&domain_id) else {
@@ -431,7 +441,7 @@ impl crate::TermWindow {
             return;
         };
         self.files_changed();
-        let Some((_, domain_id, _)) = self.files_target() else {
+        let Some((domain_id, _)) = self.files_target() else {
             return;
         };
         match (action, menu.target) {
@@ -477,16 +487,15 @@ impl crate::TermWindow {
             let Some(conn) = self.files.conns.get(&domain_id) else {
                 return;
             };
-            let sftp = conn.sftp.clone();
+            let remote = conn.remote.clone();
             let generation = conn.generation;
-            let target = path.clone();
             self.files_spawn(
                 domain_id,
                 generation,
-                async move { sftp.metadata(target.as_str()).await.map_err(describe) },
+                async move { remote.follow_link(&path).await },
                 move |tw, result| match result {
-                    Ok(meta) if meta.ty.is_dir() => tw.files_navigate_in(domain_id, path),
-                    Ok(meta) => tw.files_download(domain_id, path, meta.size),
+                    Ok((true, dir, _)) => tw.files_navigate_in(domain_id, dir),
+                    Ok((false, file, size)) => tw.files_download(domain_id, file, size),
                     Err(err) => {
                         if let Some(conn) = tw.files.conns.get_mut(&domain_id) {
                             conn.notice = Some(err);
@@ -534,7 +543,7 @@ impl crate::TermWindow {
         if !self.sidebar_bounds().contains(euclid::point2(x, y)) {
             return false;
         }
-        let Some((_, domain_id, _)) = self.files_target() else {
+        let Some((domain_id, _)) = self.files_target() else {
             return false;
         };
         self.files_upload_paths(domain_id, paths.to_vec());
@@ -587,7 +596,7 @@ impl crate::TermWindow {
         let Some(conn) = conn else {
             return;
         };
-        let sftp = conn.sftp.clone();
+        let remote = conn.remote.clone();
         let generation = conn.generation;
 
         let mut files = vec![];
@@ -616,9 +625,9 @@ impl crate::TermWindow {
             generation,
             async move {
                 let mut checked = vec![];
-                for (local, remote, size) in files {
-                    let exists = sftp.metadata(remote.as_str()).await.is_ok();
-                    checked.push((local, remote, size, exists));
+                for (local, path, size) in files {
+                    let exists = remote.exists(&path).await;
+                    checked.push((local, path, size, exists));
                 }
                 checked
             },
@@ -711,8 +720,8 @@ impl crate::TermWindow {
     /// Start the next queued transfer, if none is running.
     fn files_pump_transfers(&mut self) {
         while let Some((job, cancel)) = self.files.transfers.start_next() {
-            let sftp = self.files.conns.get(&job.domain).map(|c| c.sftp.clone());
-            let (Some(sftp), Some(window)) = (sftp, self.window.clone()) else {
+            let remote = self.files.conns.get(&job.domain).map(|c| c.remote.clone());
+            let (Some(remote), Some(window)) = (remote, self.window.clone()) else {
                 self.files
                     .transfers
                     .finish(job.id, Err("连接已断开".to_string()));
@@ -739,13 +748,35 @@ impl crate::TermWindow {
                     }
                 };
                 let upload = matches!(job.dir, Direction::Upload { .. });
-                let result = match job.dir {
-                    Direction::Upload { local, remote } => {
-                        run_upload(sftp, local, remote, cancel, report).await
-                    }
-                    Direction::Download { remote, local } => {
-                        run_download(sftp, remote, local, cancel, report).await
-                    }
+                let result = match (job.dir, remote) {
+                    (
+                        Direction::Upload {
+                            local,
+                            remote: path,
+                        },
+                        Remote::Sftp(sftp),
+                    ) => run_upload(sftp, local, path, cancel, report).await,
+                    (
+                        Direction::Upload {
+                            local,
+                            remote: path,
+                        },
+                        Remote::Wsl(target),
+                    ) => run_wsl_upload(target, local, path, cancel, report).await,
+                    (
+                        Direction::Download {
+                            remote: path,
+                            local,
+                        },
+                        Remote::Sftp(sftp),
+                    ) => run_download(sftp, path, local, cancel, report).await,
+                    (
+                        Direction::Download {
+                            remote: path,
+                            local,
+                        },
+                        Remote::Wsl(target),
+                    ) => run_wsl_download(target, path, local, cancel, report).await,
                 };
                 window.notify(TermWindowNotif::Apply(Box::new(move |tw| {
                     tw.files_transfer_done(id, domain_id, upload, result)
@@ -791,10 +822,8 @@ impl crate::TermWindow {
             .validate(name_errors)
             .on_submit(move |state, tw| {
                 let path = remote_join(&cwd, state.value("名称").trim());
-                tw.files_run(domain_id, move |sftp| async move {
-                    sftp.create_dir(path.as_str(), 0o755)
-                        .await
-                        .map_err(|err| format!("新建文件夹失败：{}", describe(err)))
+                tw.files_run(domain_id, move |remote| async move {
+                    remote.create_dir(&path).await
                 });
             });
         self.open_form(form);
@@ -817,8 +846,8 @@ impl crate::TermWindow {
                 }
                 let old = old.clone();
                 let new = remote_join(&parent, &name);
-                tw.files_run(domain_id, move |sftp| async move {
-                    crate::sftp::rename_file(&sftp, &old, &new).await
+                tw.files_run(domain_id, move |remote| async move {
+                    remote.rename(&old, &new).await
                 });
             });
         self.open_form(form);
@@ -835,24 +864,8 @@ impl crate::TermWindow {
             move |_, tw| {
                 let path = path.clone();
                 let is_dir = entry.is_dir;
-                tw.files_run(domain_id, move |sftp| async move {
-                    fn failed(err: SftpChannelError) -> String {
-                        format!("删除失败：{}", describe(err))
-                    }
-                    if is_dir {
-                        let empty = crate::sftp::dir_is_empty(&sftp, &path)
-                            .await
-                            .map_err(|err| format!("删除失败：{err}"))?;
-                        if !empty {
-                            return Err(format!(
-                                "目录不为空：{}",
-                                crate::sftp::model::display_path(&path)
-                            ));
-                        }
-                        sftp.remove_dir(path.as_str()).await.map_err(failed)
-                    } else {
-                        sftp.remove_file(path.as_str()).await.map_err(failed)
-                    }
+                tw.files_run(domain_id, move |remote| async move {
+                    remote.remove(&path, is_dir).await
                 });
             },
         );
@@ -874,7 +887,7 @@ impl crate::TermWindow {
 
     fn files_scroll(&mut self, lines: isize) {
         let capacity = self.files_list_capacity();
-        let Some((_, domain_id, _)) = self.files_target() else {
+        let Some((domain_id, _)) = self.files_target() else {
             return;
         };
         let Some(conn) = self.files.conns.get_mut(&domain_id) else {
@@ -943,7 +956,7 @@ impl crate::TermWindow {
             (KeyCode::Enter, _) => {
                 let text = self.files.path_edit.clone().unwrap_or_default();
                 self.release_sidebar_focus();
-                if let Some((_, domain_id, _)) = self.files_target() {
+                if let Some((domain_id, _)) = self.files_target() {
                     let dir = self.files.conns.get(&domain_id).and_then(|conn| {
                         resolve_path_input(&text, &conn.cwd, conn.home.as_deref())
                     });
@@ -987,7 +1000,7 @@ impl crate::TermWindow {
             self.files_changed();
         }
 
-        let Some((_, domain_id, _)) = self.files_target() else {
+        let Some((domain_id, _)) = self.files_target() else {
             return;
         };
         let (x, y) = (event.coords.x as f32, event.coords.y as f32);

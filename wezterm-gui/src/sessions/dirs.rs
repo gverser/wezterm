@@ -175,8 +175,12 @@ impl DirHome {
         };
         let root = format!(r"\\wsl$\{distro}\");
         let mut starts = vec![];
-        if let Some(rest) = typed.strip_prefix('/') {
-            starts.push(PathBuf::from(format!("{root}{}", rest.replace('/', r"\"))));
+        if typed.starts_with('/') {
+            let target = crate::sessions::wsl::WslTarget {
+                distro: distro.clone(),
+                user: None,
+            };
+            starts.push(target.windows_path(typed));
         } else if is_windows_absolute(typed) {
             starts.push(PathBuf::from(typed));
         }
@@ -437,6 +441,14 @@ mod test {
             wsl().starts("/home/me/proj"),
             vec![
                 PathBuf::from(r"\\wsl$\Ubuntu\home\me\proj"),
+                PathBuf::from(r"\\wsl$\Ubuntu\"),
+            ]
+        );
+        // A Windows drive as WSL mounts it, which \\wsl$ won't open.
+        assert_eq!(
+            wsl().starts("/mnt/c/Users/me"),
+            vec![
+                PathBuf::from(r"C:\Users\me"),
                 PathBuf::from(r"\\wsl$\Ubuntu\"),
             ]
         );

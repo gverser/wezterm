@@ -2,9 +2,10 @@
 //! with progress, cancellation, and no half-written files left behind.
 
 use crate::sessions::monitor_proto::human_bytes;
-use crate::sftp::model::explain_sftp_error;
+use crate::sessions::wsl::{self, WslTarget};
+use crate::sftp::model::{explain_io_error, explain_sftp_error};
 use mux::domain::DomainId;
-use smol::io::{AsyncReadExt, AsyncWriteExt};
+use smol::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -230,6 +231,40 @@ fn io_failure(err: std::io::Error) -> String {
     err.to_string()
 }
 
+fn wsl_failure(err: std::io::Error) -> String {
+    explain_io_error(&err)
+}
+
+/// Copy `src` to `dst` a chunk at a time, giving `report` the running byte
+/// count after each, until the end or until `cancel` is set.
+async fn copy_chunks<R, W>(
+    src: &mut R,
+    dst: &mut W,
+    cancel: &AtomicBool,
+    report: &mut impl FnMut(u64),
+    read_failure: impl Fn(std::io::Error) -> String,
+    write_failure: impl Fn(std::io::Error) -> String,
+) -> Result<(), String>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; CHUNK];
+    let mut done = 0u64;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(CANCELLED.to_string());
+        }
+        let n = src.read(&mut buf).await.map_err(&read_failure)?;
+        if n == 0 {
+            return Ok(());
+        }
+        dst.write_all(&buf[..n]).await.map_err(&write_failure)?;
+        done += n as u64;
+        report(done);
+    }
+}
+
 /// Copy `remote` to `local` by way of a `.part` file, which is renamed into
 /// place when complete and removed otherwise. `report` gets the running
 /// byte count after each chunk.
@@ -238,26 +273,46 @@ pub async fn run_download(
     remote: String,
     local: PathBuf,
     cancel: Arc<AtomicBool>,
+    report: impl FnMut(u64),
+) -> Result<(), String> {
+    let open = async move { sftp.open(remote.as_str()).await.map_err(sftp_failure) };
+    download_from(open, local, cancel, report, sftp_failure).await
+}
+
+/// `run_download` from a WSL distribution, through `\\wsl$`.
+pub async fn run_wsl_download(
+    target: WslTarget,
+    remote: String,
+    local: PathBuf,
+    cancel: Arc<AtomicBool>,
+    report: impl FnMut(u64),
+) -> Result<(), String> {
+    let unc = target.windows_path(&remote);
+    let open = async move { smol::fs::File::open(&unc).await.map_err(wsl_failure) };
+    download_from(open, local, cancel, report, wsl_failure).await
+}
+
+/// Copy what `open` opens to `local`, as `run_download` describes.
+async fn download_from<R: AsyncRead + Unpin>(
+    open: impl std::future::Future<Output = Result<R, String>>,
+    local: PathBuf,
+    cancel: Arc<AtomicBool>,
     mut report: impl FnMut(u64),
+    read_failure: impl Fn(std::io::Error) -> String,
 ) -> Result<(), String> {
     let partial = partial_download_path(&local);
     let result = async {
-        let mut src = sftp.open(remote.as_str()).await.map_err(sftp_failure)?;
+        let mut src = open.await?;
         let mut dst = smol::fs::File::create(&partial).await.map_err(io_failure)?;
-        let mut buf = vec![0u8; CHUNK];
-        let mut done = 0u64;
-        loop {
-            if cancel.load(Ordering::SeqCst) {
-                return Err(CANCELLED.to_string());
-            }
-            let n = src.read(&mut buf).await.map_err(sftp_failure)?;
-            if n == 0 {
-                break;
-            }
-            dst.write_all(&buf[..n]).await.map_err(io_failure)?;
-            done += n as u64;
-            report(done);
-        }
+        copy_chunks(
+            &mut src,
+            &mut dst,
+            &cancel,
+            &mut report,
+            read_failure,
+            io_failure,
+        )
+        .await?;
         dst.flush().await.map_err(io_failure)?;
         dst.sync_all().await.map_err(io_failure)?;
         drop(dst);
@@ -305,20 +360,15 @@ pub async fn run_upload(
 
     let mut dst = sftp.create(partial.as_str()).await.map_err(sftp_failure)?;
     let written = async {
-        let mut buf = vec![0u8; CHUNK];
-        let mut done = 0u64;
-        loop {
-            if cancel.load(Ordering::SeqCst) {
-                return Err(CANCELLED.to_string());
-            }
-            let n = src.read(&mut buf).await.map_err(io_failure)?;
-            if n == 0 {
-                break;
-            }
-            dst.write_all(&buf[..n]).await.map_err(sftp_failure)?;
-            done += n as u64;
-            report(done);
-        }
+        copy_chunks(
+            &mut src,
+            &mut dst,
+            &cancel,
+            &mut report,
+            io_failure,
+            sftp_failure,
+        )
+        .await?;
         dst.close().await.map_err(sftp_failure)?;
         if let Some(existing) = &existing {
             keep_mode_and_owner(&sftp, &partial, existing).await?;
@@ -332,6 +382,68 @@ pub async fn run_upload(
         return Err(err);
     }
     put_in_place(&sftp, &partial, &target, existing.is_some()).await
+}
+
+/// `run_upload` into a WSL distribution, through `\\wsl$`. Windows can
+/// neither follow a link there nor set a file's mode, so the distribution is
+/// asked where a link leads, and to put the upload in place of a file that
+/// is there already, keeping that file's mode.
+pub async fn run_wsl_upload(
+    target: WslTarget,
+    local: PathBuf,
+    remote: String,
+    cancel: Arc<AtomicBool>,
+    mut report: impl FnMut(u64),
+) -> Result<(), String> {
+    let mut src = smol::fs::File::open(&local).await.map_err(io_failure)?;
+    let unc = target.windows_path(&remote);
+    let is_link = smol::unblock(move || {
+        std::fs::symlink_metadata(&unc).map_or(false, |m| m.file_type().is_symlink())
+    })
+    .await;
+    let dest = match is_link {
+        true => wsl::resolve(&target, &remote).await?.1,
+        false => remote,
+    };
+    let dest_unc = target.windows_path(&dest);
+    let existed = {
+        let unc = dest_unc.clone();
+        smol::unblock(move || std::fs::symlink_metadata(&unc).is_ok()).await
+    };
+    let partial = partial_upload_path(&dest);
+    let partial_unc = target.windows_path(&partial);
+
+    let mut dst = smol::fs::File::create(&partial_unc)
+        .await
+        .map_err(wsl_failure)?;
+    let written = async {
+        copy_chunks(
+            &mut src,
+            &mut dst,
+            &cancel,
+            &mut report,
+            io_failure,
+            wsl_failure,
+        )
+        .await?;
+        dst.flush().await.map_err(wsl_failure)
+    }
+    .await;
+    drop(dst);
+    if let Err(err) = written {
+        let _ = smol::fs::remove_file(&partial_unc).await;
+        return Err(err);
+    }
+    if existed {
+        return wsl::replace_keeping_mode(&target, &partial, &dest)
+            .await
+            .map_err(|err| format!("{err}；上传的文件留在 {partial}"));
+    }
+    if let Err(err) = smol::fs::rename(&partial_unc, &dest_unc).await {
+        let _ = smol::fs::remove_file(&partial_unc).await;
+        return Err(wsl_failure(err));
+    }
+    Ok(())
 }
 
 /// Give the finished upload at `partial` the mode of the file it replaces,

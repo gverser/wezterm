@@ -1,9 +1,10 @@
-//! The sidebar's file page: an sftp browser over the active pane's ssh
-//! connection.
+//! The sidebar's file page: a file browser for the active pane, over sftp on
+//! its ssh connection, or through `\\wsl$` for a pane in WSL (see
+//! `remote`).
 //!
 //! What each connection is showing lives on the window (`TermWindow.files`),
-//! one `FilesConn` per sidebar ssh domain, so switching to a pane on another
-//! server and back finds the page where it was left. The requests themselves
+//! one `FilesConn` per sidebar ssh domain or WSL domain, so switching to a
+//! pane on another server and back finds the page where it was left. The requests themselves
 //! run on the main thread's executor and report back through
 //! `TermWindowNotif::Apply`.
 
@@ -11,7 +12,10 @@ pub mod dialogs;
 #[cfg(test)]
 mod live_test;
 pub mod model;
+pub mod remote;
 pub mod transfer;
+#[cfg(test)]
+mod wsl_live_test;
 
 use crate::sftp::model::{explain_sftp_error, FileEntry};
 use crate::sftp::transfer::{TransferJob, TransferQueue};
@@ -188,9 +192,9 @@ pub struct FilesMenu {
 /// One connection's page.
 pub struct FilesConn {
     /// `RemoteSshDomain::authenticated_session`'s counter: a reconnect
-    /// starts the page afresh.
+    /// starts the page afresh. Always 0 in WSL, which has no connection.
     pub generation: u64,
-    pub sftp: Sftp,
+    pub remote: remote::Remote,
     /// The directory listed; empty until the home directory is known.
     pub cwd: String,
     pub home: Option<String>,
