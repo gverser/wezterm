@@ -17,7 +17,8 @@ pub struct CommandTemplate {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CommandTemplates {
-    /// In the order they were added, which is the order they are listed in.
+    /// In the order they are listed in: the order they were added, unless
+    /// moved since.
     #[serde(default)]
     pub templates: Vec<CommandTemplate>,
 }
@@ -79,6 +80,22 @@ impl CommandTemplates {
             None => self.templates.push(template),
         }
         Ok(())
+    }
+
+    /// Move the template called `name` down the list (`delta > 0`) or up,
+    /// stopping at the ends. Returns whether it moved.
+    pub fn move_by(&mut self, name: &str, delta: isize) -> bool {
+        let Some(from) = self.templates.iter().position(|t| t.name == name) else {
+            return false;
+        };
+        let last = self.templates.len() as isize - 1;
+        let to = (from as isize + delta).clamp(0, last) as usize;
+        if to == from {
+            return false;
+        }
+        let template = self.templates.remove(from);
+        self.templates.insert(to, template);
+        true
     }
 
     /// Returns whether there was such a template.
@@ -234,6 +251,45 @@ mod test {
             Err(TemplateError::EmptyCommand)
         );
         assert_eq!(templates, two());
+    }
+
+    #[test]
+    fn move_by_moves_a_template_up_or_down() {
+        let mut templates = two();
+        templates.templates.push(t("甲", "echo a"));
+        assert!(templates.move_by("甲", -1));
+        assert_eq!(
+            templates.templates,
+            vec![
+                t("跳板机", "ssh -J jump host"),
+                t("甲", "echo a"),
+                t("日志", "tail -F a.log")
+            ]
+        );
+        assert!(templates.move_by("跳板机", 1));
+        assert_eq!(
+            templates.templates,
+            vec![
+                t("甲", "echo a"),
+                t("跳板机", "ssh -J jump host"),
+                t("日志", "tail -F a.log")
+            ]
+        );
+    }
+
+    #[test]
+    fn move_by_stops_at_the_ends() {
+        let mut templates = two();
+        assert!(!templates.move_by("跳板机", -1));
+        assert!(!templates.move_by("日志", 1));
+        assert!(!templates.move_by("没有", 1));
+        assert_eq!(templates, two());
+        // Further than there is goes as far as there is.
+        assert!(templates.move_by("跳板机", 5));
+        assert_eq!(
+            templates.templates,
+            vec![t("日志", "tail -F a.log"), t("跳板机", "ssh -J jump host")]
+        );
     }
 
     #[test]
