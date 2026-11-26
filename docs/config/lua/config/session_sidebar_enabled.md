@@ -207,9 +207,10 @@ the list starts empty.
 ### The file page
 
 The **文件** page browses the server that the active pane is connected to, over
-sftp on the same connection; with a local pane active it just says so. Each
-connection remembers where it was, so switching between panes on different
-servers switches the page too.
+sftp on the same connection, or, for a pane in WSL, the distribution's files
+(see [WSL panes](#wsl-panes-on-the-file-page) below); with any other local
+pane active it just says so. Each connection remembers where it was, so
+switching between panes on different servers switches the page too.
 
 Along the top are the current path (click it to type another one; relative
 paths are taken from the current directory and `~` from the home directory),
@@ -230,6 +231,26 @@ installed there; on servers without it, following does nothing.
 Only files and empty folders can be deleted, after a confirmation; a folder
 with anything in it is refused with 目录不为空. Renaming onto a name that is
 already taken is refused. Folders can't be uploaded.
+
+#### WSL panes on the file page
+
+For a pane in a WSL distribution -- a [WSL session](#wsl-sessions) or any
+[WSL domain](../WslDomain.md) -- the page works the same way, without sftp or
+sshd: it reads and writes the files from Windows through
+`\\wsl$\<distribution>`, and a directory on a Windows drive, such as
+`/mnt/c/Users/me`, on the drive itself. Paths are shown and typed as Linux
+paths. The home directory is the session's user's. Following the terminal
+works as it does over ssh: the pane's shell carries its id
+(`WEZTERM_REMOTE_PANE`, passed in through `WSLENV`), and a small script that
+`wsl.exe` runs in the distribution reports its directory.
+
+* Windows reaches `\\wsl$` as the distribution's default user, whichever
+  user the session logs in as, so a directory only another user may read,
+  such as `/root` for a session as root, is refused with 权限不足.
+* Windows can't follow a link there; double clicking one asks the
+  distribution where it leads and goes there, or downloads that file.
+* Uploading over an existing file keeps its mode, and its owner where the
+  user may change it, as over sftp.
 
 Names that aren't UTF-8 are shown as GBK (bytes that aren't GBK either show as
 �), and can be opened, downloaded, renamed and deleted like any other;

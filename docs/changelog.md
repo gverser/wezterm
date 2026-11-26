@@ -100,6 +100,11 @@ As features stabilize some brief notes about them will accumulate here.
   has *新建 WSL 会话* on Windows: a session in a WSL distribution, picked from
   the ones installed, logging in as its default user or one named, without
   setting up a WSL domain or sshd.
+* The sidebar's [file page](config/lua/config/session_sidebar_enabled.md#wsl-panes-on-the-file-page)
+  also browses a WSL pane's distribution, through `\\wsl$`, and follows its
+  shell's directory: upload, download, new folder, rename and delete work as
+  over sftp. A WSL pane's shell now has `WEZTERM_REMOTE_PANE` set to its pane
+  id.
 * Command templates in the [session
   sidebar](config/lua/config/session_sidebar_enabled.md#directory-and-command-templates):
   the session form's 命令 field drops down saved, named commands, showing each
