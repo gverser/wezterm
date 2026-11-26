@@ -56,6 +56,22 @@ pub fn is_wsl_domain(name: &str) -> bool {
         .map_or(false, |prefix| prefix.eq_ignore_ascii_case("wsl:"))
 }
 
+/// The names of the domains there are: a session's 域 must be one of them,
+/// or spawning in it fails.
+fn domain_names() -> Vec<String> {
+    Mux::get()
+        .iter_domains()
+        .iter()
+        .map(|d| d.domain_name().to_string())
+        .collect()
+}
+
+/// The 域 dropdown's picks, as the domains now are.
+fn domain_picks_now() -> Vec<(String, String)> {
+    let default = Mux::get().default_domain().domain_name().to_string();
+    forms::domain_picks(&domain_names(), &default)
+}
+
 /// Width of the page tab rail down the sidebar's left edge at `dpi`: room
 /// for an icon over a two-character label.
 ///
@@ -1041,9 +1057,10 @@ impl super::TermWindow {
             &name,
             &spawn,
             wezterm_sessions::templates::load_command_templates,
+            domain_picks_now,
             crate::sftp::dialogs::can_pick_folders(),
         ))
-        .validate(forms::validate_local_form)
+        .validate(|state| forms::validate_local_form(state, &domain_names()))
         .on_extra(|field, tw| tw.browse_folder_for_form_field(field))
         .on_drop_action(|field, action, state, tw| {
             let command = state.fields[field].value.clone();
@@ -1100,6 +1117,7 @@ impl super::TermWindow {
             .on_change(forms::apply_auth_choice)
             .validate(forms::validate_ssh_form)
             .on_extra(|field, tw| tw.browse_for_form_field(field))
+            .on_action(|_, state, tw| tw.test_ssh_connection(state))
             .on_submit(move |state, tw| {
                 let (name, host) = forms::ssh_form_values(state);
                 let id = match target {

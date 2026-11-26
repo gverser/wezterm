@@ -74,6 +74,7 @@ pub mod box_model;
 pub mod charselect;
 pub mod clipboard;
 mod command_templates;
+mod connection_test;
 pub mod feishu_panel;
 pub mod form;
 pub mod keyevent;

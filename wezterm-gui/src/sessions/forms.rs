@@ -65,6 +65,7 @@ pub fn ssh_form(name: &str, host: Option<&SshHost>) -> FormState {
             FormButton::Primary("保存".to_string()),
             FormButton::Cancel("取消".to_string()),
             FormButton::Extra("浏览…".to_string(), 6),
+            FormButton::Action("测试连接".to_string()),
         ],
     );
     apply_auth_choice(&mut state);
@@ -173,18 +174,21 @@ pub fn template_picks(templates: &CommandTemplates) -> Vec<(String, String)> {
 }
 
 /// The form for a local session; `new` when it is to be created on saving.
-/// Its command can be filled in from the templates `templates` gives, which
-/// it asks for again each time its list drops down; `can_browse` when there
-/// is a folder dialog to fill the directory in from.
+/// Its command can be filled in from the templates `templates` gives, and
+/// its domain from the picks `domains` gives (see `domain_picks`); each is
+/// asked for again whenever its list drops down. `can_browse` when there is
+/// a folder dialog to fill the directory in from.
 pub fn local_form(
     new: bool,
     name: &str,
     spawn: &SessionSpawn,
     templates: impl Fn() -> CommandTemplates + 'static,
+    domains: impl Fn() -> Vec<(String, String)> + 'static,
     can_browse: bool,
 ) -> FormState {
     let title = if new { "新建会话" } else { "编辑会话" };
     let source = PickSource(Rc::new(move || template_picks(&templates())));
+    let domain_source = PickSource(Rc::new(domains));
     let command = spawn
         .args
         .as_ref()
@@ -194,7 +198,13 @@ pub fn local_form(
         title,
         vec![
             Field::text("名称", name),
-            Field::text("域", &domain_to_string(&spawn.domain)),
+            Field::text("域", &domain_to_string(&spawn.domain)).with_dropdown(Dropdown {
+                button: "选择 ▾".to_string(),
+                picks: (domain_source.0)(),
+                empty: "没有可用的域".to_string(),
+                actions: vec![],
+                source: Some(domain_source),
+            }),
             Field::text(
                 "目录",
                 &spawn
@@ -229,18 +239,46 @@ pub fn local_form(
     state
 }
 
+/// The 域 dropdown's picks, from the names of the domains there are and
+/// the default one's: the default first, which leaves the field blank, then
+/// the domains a session can be put in, local first and the rest by name.
+pub fn domain_picks(names: &[String], default: &str) -> Vec<(String, String)> {
+    // The mux's own, for overlays such as the launcher, and the ones the
+    // sidebar's ssh sessions run in, which belong to those sessions.
+    let internal = |name: &str| {
+        name == "TermWizTerminalDomain"
+            || wezterm_sessions::ssh::node_of_domain_name(name).is_some()
+    };
+    let mut names: Vec<&String> = names.iter().filter(|n| !internal(n)).collect();
+    names.sort_by_key(|n| (n.as_str() != "local", n.to_lowercase()));
+    std::iter::once((format!("默认（{default}）"), String::new()))
+        .chain(names.into_iter().map(|n| (n.clone(), n.clone())))
+        .collect()
+}
+
 /// Whether a command that isn't blank splits into a program and its
 /// arguments.
 fn command_parses(command: &str) -> bool {
     shlex::split(command).map_or(false, |a| !a.is_empty())
 }
 
-pub fn validate_local_form(state: &FormState) -> Vec<(usize, String)> {
+/// What is wrong with a local session form; `domains` are the names of
+/// the domains there are.
+pub fn validate_local_form(state: &FormState, domains: &[String]) -> Vec<(usize, String)> {
+    let mut errors = vec![];
+    let domain = state.value("域").trim();
+    if !domain.is_empty() && !domains.iter().any(|d| d == domain) {
+        if let Some(i) = state.index_of("域") {
+            errors.push((i, format!("没有叫「{domain}」的域")));
+        }
+    }
     let command = state.value("命令").trim();
     if !command.is_empty() && !command_parses(command) {
-        return vec![(state.index_of("命令").unwrap(), "命令无法解析".to_string())];
+        if let Some(i) = state.index_of("命令") {
+            errors.push((i, "命令无法解析".to_string()));
+        }
     }
-    vec![]
+    errors
 }
 
 /// The node name and spawn the form describes. Blank fields mean "the
@@ -440,6 +478,19 @@ mod test {
     }
 
     #[test]
+    fn an_ssh_form_can_test_the_connection() {
+        for state in [ssh_form("", None), ssh_form("web", Some(&saved()))] {
+            assert!(
+                state
+                    .buttons
+                    .contains(&FormButton::Action("测试连接".to_string())),
+                "{:?}",
+                state.buttons
+            );
+        }
+    }
+
+    #[test]
     fn existing_ssh_form_shows_saved_values() {
         let state = ssh_form("web01", Some(&saved()));
         assert_eq!(state.title, "编辑 SSH 会话");
@@ -555,14 +606,21 @@ mod test {
                 .into_iter()
                 .collect(),
         };
-        let mut state = local_form(false, "casb", &old, CommandTemplates::default, true);
+        let mut state = local_form(
+            false,
+            "casb",
+            &old,
+            CommandTemplates::default,
+            Vec::new,
+            true,
+        );
         assert_eq!(state.value("域"), "main");
         assert_eq!(state.value("目录"), "D:/work");
         assert_eq!(state.value("命令"), "bash");
         set(&mut state, "域", "");
         set(&mut state, "目录", " ");
         set(&mut state, "命令", "htop -d 5");
-        assert!(validate_local_form(&state).is_empty());
+        assert!(validate_local_form(&state, &[]).is_empty());
         let (name, spawn) = local_form_values(&state, &old);
         assert_eq!(name, "casb");
         assert_eq!(spawn.domain, SpawnTabDomain::DefaultDomain);
@@ -578,11 +636,27 @@ mod test {
     fn a_local_form_is_titled_for_what_it_does() {
         let spawn = SessionSpawn::default();
         assert_eq!(
-            local_form(true, "新建会话", &spawn, CommandTemplates::default, true).title,
+            local_form(
+                true,
+                "新建会话",
+                &spawn,
+                CommandTemplates::default,
+                Vec::new,
+                true
+            )
+            .title,
             "新建会话"
         );
         assert_eq!(
-            local_form(false, "casb", &spawn, CommandTemplates::default, true).title,
+            local_form(
+                false,
+                "casb",
+                &spawn,
+                CommandTemplates::default,
+                Vec::new,
+                true
+            )
+            .title,
             "编辑会话"
         );
     }
@@ -594,11 +668,12 @@ mod test {
             "x",
             &SessionSpawn::default(),
             CommandTemplates::default,
+            Vec::new,
             true,
         );
         set(&mut state, "命令", "echo \"unterminated");
         assert_eq!(
-            validate_local_form(&state),
+            validate_local_form(&state, &[]),
             vec![(state.index_of("命令").unwrap(), "命令无法解析".to_string())]
         );
     }
@@ -666,7 +741,14 @@ mod test {
 
     #[test]
     fn the_command_can_be_picked_from_the_templates() {
-        let state = local_form(true, "新建会话", &SessionSpawn::default(), templates, true);
+        let state = local_form(
+            true,
+            "新建会话",
+            &SessionSpawn::default(),
+            templates,
+            Vec::new,
+            true,
+        );
         let field = &state.fields[state.index_of("命令").unwrap()];
         let dropdown = field.dropdown.as_ref().expect("a dropdown");
         assert_eq!(dropdown.button, "模板 ▾");
@@ -704,6 +786,7 @@ mod test {
             "新建会话",
             &SessionSpawn::default(),
             move || from.borrow().clone(),
+            Vec::new,
             true,
         );
         let command = state.index_of("命令").unwrap();
@@ -722,10 +805,86 @@ mod test {
         assert_eq!(picks(&state), template_picks(&templates()));
     }
 
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn domain_picks_put_the_default_first_and_leave_out_internal_ones() {
+        let picks = domain_picks(
+            &names(&[
+                "WSL:Ubuntu",
+                "sidebar-ssh:3",
+                "SSH:web",
+                "TermWizTerminalDomain",
+                "local",
+                "unix",
+            ]),
+            "unix",
+        );
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            picks,
+            vec![
+                pair("默认（unix）", ""),
+                pair("local", "local"),
+                pair("SSH:web", "SSH:web"),
+                pair("unix", "unix"),
+                pair("WSL:Ubuntu", "WSL:Ubuntu"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_domain_can_be_picked_from_the_domains() {
+        let state = local_form(
+            true,
+            "新建会话",
+            &SessionSpawn::default(),
+            CommandTemplates::default,
+            || domain_picks(&names(&["local", "WSL:Ubuntu"]), "local"),
+            true,
+        );
+        let field = &state.fields[state.index_of("域").unwrap()];
+        let dropdown = field.dropdown.as_ref().expect("a dropdown");
+        assert_eq!(dropdown.button, "选择 ▾");
+        assert_eq!(dropdown.picks.len(), 3);
+        assert_eq!(dropdown.picks[0].1, "");
+        assert!(dropdown.actions.is_empty());
+        assert!(dropdown.source.is_some(), "read afresh each time");
+    }
+
+    #[test]
+    fn a_domain_there_is_none_of_is_rejected() {
+        let known = names(&["local", "WSL:Ubuntu"]);
+        let mut state = local_form(
+            true,
+            "x",
+            &SessionSpawn::default(),
+            CommandTemplates::default,
+            Vec::new,
+            true,
+        );
+        let domain = state.index_of("域").unwrap();
+        set(&mut state, "域", "nosuch");
+        assert_eq!(
+            validate_local_form(&state, &known),
+            vec![(domain, "没有叫「nosuch」的域".to_string())]
+        );
+        set(&mut state, "域", " WSL:Ubuntu ");
+        assert!(validate_local_form(&state, &known).is_empty());
+        set(&mut state, "域", "");
+        assert!(validate_local_form(&state, &known).is_empty());
+        // Both fields say what is wrong with them.
+        set(&mut state, "域", "nosuch");
+        set(&mut state, "命令", "echo \"unterminated");
+        assert_eq!(validate_local_form(&state, &known).len(), 2);
+    }
+
     #[test]
     fn the_directory_has_a_browse_button_when_there_is_a_folder_dialog() {
         let spawn = SessionSpawn::default();
-        let state = local_form(true, "新建会话", &spawn, templates, true);
+        let state = local_form(true, "新建会话", &spawn, templates, Vec::new, true);
         let dir = state.index_of("目录").unwrap();
         assert!(
             state
@@ -734,7 +893,7 @@ mod test {
             "{:?}",
             state.buttons
         );
-        let state = local_form(true, "新建会话", &spawn, templates, false);
+        let state = local_form(true, "新建会话", &spawn, templates, Vec::new, false);
         assert!(!state
             .buttons
             .iter()

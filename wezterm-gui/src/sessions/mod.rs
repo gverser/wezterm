@@ -15,6 +15,7 @@ pub mod forms;
 pub mod monitor;
 pub mod monitor_proto;
 pub mod ssh;
+pub mod ssh_probe;
 
 use std::ops::Range;
 

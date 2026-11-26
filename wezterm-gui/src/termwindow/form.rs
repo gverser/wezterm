@@ -133,7 +133,12 @@ pub enum DropRow {
 pub struct OpenDropdown {
     pub field: usize,
     pub highlight: Option<DropRow>,
+    /// The first pick shown, when there are more than fit.
+    pub scroll: usize,
 }
+
+/// How many picks a dropped down list shows at once; the rest scroll.
+pub const DROPDOWN_CAPACITY: usize = 10;
 
 /// What choosing a row did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +164,27 @@ pub enum FormButton {
     Cancel(String),
     /// An extra action tied to a field, such as "浏览…" next to a path.
     Extra(String, usize),
+    /// An action of the whole form, such as "测试连接", in the row of
+    /// buttons: the form is checked first, and stays open.
+    Action(String),
+}
+
+/// How a form's status line reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusKind {
+    /// Something is under way; actions wait for it.
+    Busy,
+    Ok,
+    Failed,
+}
+
+/// What a form says, under its buttons, about something it set going.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormStatus {
+    pub kind: StatusKind,
+    pub text: String,
+    /// What the fields held when it was said: it is about those.
+    values: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -180,6 +206,7 @@ pub struct FormState {
     pub danger: bool,
     /// The list a field has dropped down, if any.
     pub open: Option<OpenDropdown>,
+    pub status: Option<FormStatus>,
 }
 
 impl FormState {
@@ -196,11 +223,40 @@ impl FormState {
             errors: vec![],
             danger: false,
             open: None,
+            status: None,
         };
         if let Some(first) = state.fields.iter().position(|f| f.enabled) {
             state.focus_field(first);
         }
         state
+    }
+
+    /// Say `text` under the buttons, about what the fields now hold.
+    pub fn set_status(&mut self, kind: StatusKind, text: &str) {
+        self.status = Some(FormStatus {
+            kind,
+            text: text.to_string(),
+            values: self.values(),
+        });
+    }
+
+    fn values(&self) -> Vec<String> {
+        self.fields.iter().map(|f| f.value.clone()).collect()
+    }
+
+    /// The status line, unless the fields have changed since it was set:
+    /// it would be about something else. Busy shows regardless.
+    pub fn shown_status(&self) -> Option<&FormStatus> {
+        self.status
+            .as_ref()
+            .filter(|s| s.kind == StatusKind::Busy || s.values == self.values())
+    }
+
+    /// Whether something the form set going is still under way.
+    pub fn busy(&self) -> bool {
+        self.status
+            .as_ref()
+            .map_or(false, |s| s.kind == StatusKind::Busy)
     }
 
     /// What `c` does to a confirmation -- a form with nothing to type in:
@@ -493,8 +549,72 @@ impl FormState {
             self.open = Some(OpenDropdown {
                 field: i,
                 highlight: None,
+                scroll: 0,
             });
         }
+    }
+
+    /// The rows the open list shows: the picks in view, then the rest.
+    pub fn shown_dropdown_rows(&self) -> Vec<(DropRow, bool)> {
+        let Some(open) = self.open else {
+            return vec![];
+        };
+        let shown = self.shown_picks();
+        self.dropdown_rows(open.field)
+            .into_iter()
+            .filter(|(row, _)| match row {
+                DropRow::Pick(n) => shown.contains(n),
+                _ => true,
+            })
+            .collect()
+    }
+
+    fn pick_count(&self, i: usize) -> usize {
+        self.fields
+            .get(i)
+            .and_then(|f| f.dropdown.as_ref())
+            .map_or(0, |d| d.picks.len())
+    }
+
+    /// The picks of the open list in view.
+    fn shown_picks(&self) -> std::ops::Range<usize> {
+        match self.open {
+            Some(open) => crate::sessions::visible_range(
+                self.pick_count(open.field),
+                open.scroll,
+                DROPDOWN_CAPACITY,
+            ),
+            None => 0..0,
+        }
+    }
+
+    /// Scroll the open list's picks by `delta`, keeping within them.
+    /// Returns whether that changed anything.
+    pub fn scroll_dropdown(&mut self, delta: isize) -> bool {
+        let Some(open) = self.open else {
+            return false;
+        };
+        let most = self
+            .pick_count(open.field)
+            .saturating_sub(DROPDOWN_CAPACITY) as isize;
+        let scroll = (open.scroll as isize + delta).clamp(0, most) as usize;
+        self.open = Some(OpenDropdown { scroll, ..open });
+        scroll != open.scroll
+    }
+
+    /// Which picks are in view, when they don't all fit.
+    pub fn dropdown_more(&self) -> Option<String> {
+        let open = self.open?;
+        let total = self.pick_count(open.field);
+        if total <= DROPDOWN_CAPACITY {
+            return None;
+        }
+        let shown = self.shown_picks();
+        Some(format!(
+            "第 {}–{} 个，共 {total} 个（滚轮翻看）",
+            shown.start + 1,
+            shown.end
+        ))
     }
 
     pub fn close_dropdown(&mut self) {
@@ -537,6 +657,25 @@ impl FormState {
             highlight: Some(usable[next as usize]),
             ..open
         });
+        self.reveal_highlight();
+    }
+
+    /// Scroll the open list so that a highlighted pick is in view.
+    fn reveal_highlight(&mut self) {
+        let Some(open) = self.open else {
+            return;
+        };
+        let Some(DropRow::Pick(n)) = open.highlight else {
+            return;
+        };
+        let scroll = if n < open.scroll {
+            n
+        } else if n >= open.scroll + DROPDOWN_CAPACITY {
+            n + 1 - DROPDOWN_CAPACITY
+        } else {
+            return;
+        };
+        self.open = Some(OpenDropdown { scroll, ..open });
     }
 
     fn can_choose(&self, row: DropRow) -> bool {
@@ -554,6 +693,7 @@ impl FormState {
                     highlight: Some(row),
                     ..open
                 });
+                self.reveal_highlight();
                 true
             }
             _ => false,
@@ -589,7 +729,12 @@ impl FormState {
             return None;
         };
         let dropdown = self.fields.get(open.field)?.dropdown.as_ref()?;
-        dropdown.picks.get(n).map(|(_, value)| value.as_str())
+        // Not when it would only repeat the name, or show nothing.
+        dropdown
+            .picks
+            .get(n)
+            .filter(|(name, value)| !value.is_empty() && value != name)
+            .map(|(_, value)| value.as_str())
     }
 
     /// Replace field `i`'s picks, e.g. with those read afresh.
@@ -961,6 +1106,7 @@ type Submit = Box<dyn Fn(&FormState, &mut TermWindow)>;
 type Change = Box<dyn Fn(&mut FormState)>;
 type Extra = Box<dyn Fn(usize, &mut TermWindow)>;
 type DropActionFn = Box<dyn Fn(usize, usize, &FormState, &mut TermWindow)>;
+type ActionFn = Box<dyn Fn(usize, &FormState, &mut TermWindow)>;
 
 pub struct FormModal {
     state: RefCell<FormState>,
@@ -974,6 +1120,7 @@ pub struct FormModal {
     on_change: Change,
     on_extra: Extra,
     on_drop_action: DropActionFn,
+    on_action: ActionFn,
     on_cancel: Box<dyn Fn(&mut TermWindow)>,
     enter_guard: Option<(std::time::Instant, std::time::Duration)>,
 }
@@ -991,6 +1138,7 @@ impl FormModal {
             on_change: Box::new(|_| {}),
             on_extra: Box::new(|_, _| {}),
             on_drop_action: Box::new(|_, _, _, _| {}),
+            on_action: Box::new(|_, _, _| {}),
             on_cancel: Box::new(|_| {}),
             enter_guard: None,
         }
@@ -1034,6 +1182,20 @@ impl FormModal {
     ) -> Self {
         self.on_drop_action = Box::new(f);
         self
+    }
+
+    /// Called with (button, the form) when `FormButton::Action` button
+    /// `button` is pressed and the form checks out. The form stays open;
+    /// the callback can say how it went with `set_status`.
+    pub fn on_action(mut self, f: impl Fn(usize, &FormState, &mut TermWindow) + 'static) -> Self {
+        self.on_action = Box::new(f);
+        self
+    }
+
+    /// Say `text` under the buttons; see `FormState::set_status`.
+    pub fn set_status(&self, kind: StatusKind, text: &str, term_window: &mut TermWindow) {
+        self.state.borrow_mut().set_status(kind, text);
+        self.changed(term_window);
     }
 
     /// Carry out what choosing a dropdown row did.
@@ -1099,21 +1261,37 @@ impl FormModal {
     }
 
     fn submit(&self, term_window: &mut TermWindow) {
-        let errors = (self.validate)(&self.state.borrow());
-        if errors.is_empty() {
+        if self.checks_out(term_window) {
             let state = self.state.borrow().clone();
             // Close first: submitting may open another modal in our place.
             term_window.cancel_modal();
             (self.on_submit)(&state, term_window);
-        } else {
-            {
-                let mut state = self.state.borrow_mut();
-                let first = errors[0].0;
-                state.errors = errors;
-                state.focus_field(first);
-            }
-            self.changed(term_window);
         }
+    }
+
+    /// Validate the form; if something is wrong, show what and go to it.
+    fn checks_out(&self, term_window: &mut TermWindow) -> bool {
+        let errors = (self.validate)(&self.state.borrow());
+        if errors.is_empty() {
+            return true;
+        }
+        {
+            let mut state = self.state.borrow_mut();
+            let first = errors[0].0;
+            state.errors = errors;
+            state.focus_field(first);
+        }
+        self.changed(term_window);
+        false
+    }
+
+    fn act(&self, button: usize, term_window: &mut TermWindow) {
+        if self.state.borrow().busy() || !self.checks_out(term_window) {
+            return;
+        }
+        // A copy: the callback may well set the status.
+        let state = self.state.borrow().clone();
+        (self.on_action)(button, &state, term_window);
     }
 
     fn paste(&self, term_window: &mut TermWindow) {
@@ -1223,6 +1401,7 @@ impl FormModal {
                     Some(FormButton::Primary(_)) => self.submit(term_window),
                     Some(FormButton::Cancel(_)) => self.cancel(term_window),
                     Some(FormButton::Extra(_, field)) => (self.on_extra)(field, term_window),
+                    Some(FormButton::Action(_)) => self.act(b, term_window),
                     None => {}
                 }
             }
@@ -1473,16 +1652,33 @@ impl FormModal {
         rows.push(block(vec![plain(String::new())]));
         let mut buttons = vec![];
         for (b, button) in state.buttons.iter().enumerate() {
-            let (label, kind) = match button {
-                FormButton::Primary(l) => (l, ButtonKind::Primary(state.danger)),
-                FormButton::Cancel(l) => (l, ButtonKind::Plain),
+            let (label, kind, enabled) = match button {
+                FormButton::Primary(l) => (l, ButtonKind::Primary(state.danger), true),
+                FormButton::Cancel(l) => (l, ButtonKind::Plain, true),
+                FormButton::Action(l) => (l, ButtonKind::Plain, !state.busy()),
                 FormButton::Extra(..) => continue,
             };
-            buttons.push(
-                dialog_button(&font, dpi, label, kind, true).item_type(tag(Target::Button(b))),
-            );
+            let mut e = dialog_button(&font, dpi, label, kind, enabled);
+            if enabled {
+                e = e.item_type(tag(Target::Button(b)));
+            }
+            buttons.push(e);
         }
         rows.push(block(buttons));
+        if let Some(status) = state.shown_status() {
+            let color = match status.kind {
+                StatusKind::Busy => label_text,
+                StatusKind::Ok => lin(palette::OK),
+                StatusKind::Failed => error_color,
+            };
+            for line in wrap_cells(&status.text, width_cells.saturating_sub(2)) {
+                rows.push(block(vec![plain(line).colors(ElementColors {
+                    border: BorderColor::default(),
+                    bg: InheritableColor::Inherited,
+                    text: color.into(),
+                })]));
+            }
+        }
         rows.push(block(vec![plain(state.key_hint()).colors(ElementColors {
             border: BorderColor::default(),
             bg: InheritableColor::Inherited,
@@ -1572,7 +1768,8 @@ impl FormModal {
         else {
             return Ok(vec![]);
         };
-        let rows = state.dropdown_rows(open.field);
+        let rows = state.shown_dropdown_rows();
+        let more = state.dropdown_more();
         let value = state.highlighted_value().map(str::to_string);
         drop(state);
 
@@ -1599,11 +1796,31 @@ impl FormModal {
         let row_pad = cell_w * 0.8;
         let row_w = (span - (one + pad + row_pad) * 2.).max(0.);
 
+        // Under the picks, when they don't all fit: which are in view.
+        let more_line = |text: String| {
+            Element::new(font, ElementContent::Text(text))
+                .display(DisplayType::Block)
+                .padding(BoxDimension {
+                    left: Dimension::Pixels(row_pad),
+                    right: Dimension::Pixels(row_pad),
+                    top: Dimension::Cells(0.15),
+                    bottom: Dimension::Cells(0.),
+                })
+                .min_width(Some(Dimension::Pixels(row_w)))
+                .colors(fill(raised, lin(palette::TEXT_HINT)))
+        };
+        let mut more = more;
+
         let mut children = vec![];
         let mut lit_item = None;
         let mut after_picks = false;
         for (row, enabled) in rows {
             let is_action = matches!(row, DropRow::Action(_));
+            if is_action && !after_picks {
+                if let Some(text) = more.take() {
+                    children.push(more_line(text));
+                }
+            }
             // A hairline between the picks and the actions.
             if is_action && !after_picks && !children.is_empty() {
                 children.push(
@@ -1664,6 +1881,10 @@ impl FormModal {
                 e = e.item_type(item);
             }
             children.push(e);
+        }
+        // A list with no actions under its picks.
+        if let Some(text) = more {
+            children.push(more_line(text));
         }
 
         let inner = Element::new(font, ElementContent::Children(children))
@@ -1990,6 +2211,14 @@ impl Modal for FormModal {
                     self.changed(term_window);
                 }
                 false
+            }
+            // A notch up is positive; the list moves three rows a notch.
+            (WMEK::VertWheel(amount), Some(Target::DropRow(_) | Target::DropBackground)) => {
+                let rows = if *amount > 0 { -3 } else { 3 };
+                if self.state.borrow_mut().scroll_dropdown(rows) {
+                    self.changed(term_window);
+                }
+                true
             }
             (WMEK::Press(MousePress::Left), Some(Target::Field(i))) => {
                 let streak = term_window
@@ -2532,6 +2761,35 @@ mod test {
     }
 
     #[test]
+    fn a_status_shows_until_the_fields_change() {
+        let mut f = form();
+        assert_eq!(f.shown_status(), None);
+        f.set_status(StatusKind::Ok, "连接成功");
+        assert_eq!(
+            f.shown_status().map(|s| (s.kind, s.text.as_str())),
+            Some((StatusKind::Ok, "连接成功"))
+        );
+        // Moving about the form changes nothing it was about.
+        f.focus_next();
+        assert!(f.shown_status().is_some());
+        f.insert("x");
+        assert_eq!(f.shown_status(), None, "it was about what they held before");
+    }
+
+    #[test]
+    fn a_busy_status_shows_regardless_and_holds_actions_off() {
+        let mut f = form();
+        assert!(!f.busy());
+        f.set_status(StatusKind::Busy, "正在连接…");
+        f.insert("x");
+        assert_eq!(f.shown_status().map(|s| s.kind), Some(StatusKind::Busy));
+        assert!(f.busy());
+        f.set_status(StatusKind::Failed, "密码不对");
+        assert!(!f.busy());
+        assert_eq!(f.shown_status().map(|s| s.kind), Some(StatusKind::Failed));
+    }
+
+    #[test]
     fn editing_clears_that_fields_error() {
         let mut f = form();
         f.errors = vec![(0, "坏".into()), (1, "也坏".into())];
@@ -2616,7 +2874,8 @@ mod test {
             f.open,
             Some(OpenDropdown {
                 field: 1,
-                highlight: None
+                highlight: None,
+                scroll: 0,
             })
         );
         assert_eq!(f.focus, 1);
@@ -2788,6 +3047,117 @@ mod test {
         );
         assert_eq!(highlight(&f), Some(DropRow::Pick(0)));
         assert_eq!(f.highlighted_value(), Some("echo c"));
+    }
+
+    #[test]
+    fn the_value_is_shown_only_when_it_says_more_than_the_name() {
+        let mut f = command_form("");
+        f.fields[1].dropdown.as_mut().unwrap().picks = vec![
+            ("local".into(), "local".into()),
+            ("默认（unix）".into(), "".into()),
+            ("日志".into(), "tail -F a.log".into()),
+        ];
+        f.open_dropdown(1);
+        f.dropdown_hover(DropRow::Pick(0));
+        assert_eq!(f.highlighted_value(), None);
+        f.dropdown_hover(DropRow::Pick(1));
+        assert_eq!(f.highlighted_value(), None);
+        f.dropdown_hover(DropRow::Pick(2));
+        assert_eq!(f.highlighted_value(), Some("tail -F a.log"));
+    }
+
+    /// 名称, then 命令 holding `value` with `n` templates to drop down.
+    fn long_form(n: usize, value: &str) -> FormState {
+        let mut f = command_form(value);
+        f.fields[1].dropdown.as_mut().unwrap().picks = (0..n)
+            .map(|i| (format!("模板{i}"), format!("echo {i}")))
+            .collect();
+        f
+    }
+
+    /// The picks the open list shows.
+    fn shown_picks(f: &FormState) -> Vec<usize> {
+        f.shown_dropdown_rows()
+            .into_iter()
+            .filter_map(|(row, _)| match row {
+                DropRow::Pick(n) => Some(n),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_long_list_shows_a_page_of_picks_and_all_its_actions() {
+        let mut f = long_form(25, "ls");
+        f.open_dropdown(1);
+        assert_eq!(shown_picks(&f), (0..DROPDOWN_CAPACITY).collect::<Vec<_>>());
+        let rows = f.shown_dropdown_rows();
+        assert_eq!(rows[rows.len() - 2], (DropRow::Action(0), true));
+        assert_eq!(rows[rows.len() - 1], (DropRow::Action(1), true));
+        assert_eq!(
+            f.dropdown_more(),
+            Some("第 1–10 个，共 25 个（滚轮翻看）".to_string())
+        );
+        // A list that fits says nothing of the sort.
+        let mut short = long_form(DROPDOWN_CAPACITY, "ls");
+        short.open_dropdown(1);
+        assert_eq!(shown_picks(&short).len(), DROPDOWN_CAPACITY);
+        assert_eq!(short.dropdown_more(), None);
+    }
+
+    #[test]
+    fn scrolling_a_list_keeps_within_its_picks() {
+        let mut f = long_form(25, "ls");
+        f.open_dropdown(1);
+        assert!(f.scroll_dropdown(100));
+        assert_eq!(shown_picks(&f), (15..25).collect::<Vec<_>>());
+        assert_eq!(
+            f.dropdown_more(),
+            Some("第 16–25 个，共 25 个（滚轮翻看）".to_string())
+        );
+        assert!(!f.scroll_dropdown(1), "already at the end");
+        assert!(f.scroll_dropdown(-3));
+        assert_eq!(shown_picks(&f), (12..22).collect::<Vec<_>>());
+        // It drops down at the top again.
+        f.close_dropdown();
+        f.open_dropdown(1);
+        assert_eq!(shown_picks(&f), (0..10).collect::<Vec<_>>());
+        // A short one doesn't scroll at all.
+        let mut short = long_form(3, "ls");
+        short.open_dropdown(1);
+        assert!(!short.scroll_dropdown(1));
+    }
+
+    #[test]
+    fn the_arrows_keep_the_highlight_in_view() {
+        let mut f = long_form(25, "ls");
+        f.open_dropdown(1);
+        for _ in 0..12 {
+            f.dropdown_step(1);
+        }
+        assert_eq!(highlight(&f), Some(DropRow::Pick(11)));
+        assert_eq!(shown_picks(&f), (2..12).collect::<Vec<_>>());
+        // Up from the first pick wraps to the actions, which are always
+        // there, and on up to the last pick.
+        let mut f = long_form(25, "ls");
+        f.open_dropdown(1);
+        f.dropdown_step(1);
+        f.dropdown_step(-1);
+        assert_eq!(highlight(&f), Some(DropRow::Action(1)));
+        assert_eq!(shown_picks(&f), (0..10).collect::<Vec<_>>());
+        f.dropdown_step(-1);
+        f.dropdown_step(-1);
+        assert_eq!(highlight(&f), Some(DropRow::Pick(24)));
+        assert_eq!(shown_picks(&f), (15..25).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn alt_down_scrolls_to_the_command_the_field_holds() {
+        let mut f = long_form(25, "echo 20");
+        f.focus_field(1);
+        f.dropdown_key(&KeyCode::DownArrow, KeyModifiers::ALT);
+        assert_eq!(highlight(&f), Some(DropRow::Pick(20)));
+        assert!(shown_picks(&f).contains(&20), "{:?}", shown_picks(&f));
     }
 
     #[test]
