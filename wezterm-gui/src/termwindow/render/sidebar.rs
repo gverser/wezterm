@@ -7,7 +7,7 @@ use crate::sessions::store::with_store;
 use crate::sessions::{visible_range, NodeId, Placement, RowKind, SidebarPage, VisibleRow};
 use crate::termwindow::box_model::*;
 use crate::termwindow::sidebar::{
-    is_wsl_domain, tree_row_on_screen, ContextMenu, MenuAction, SidebarFocus, SIDEBAR_LINE_HEIGHT,
+    tree_row_on_screen, ContextMenu, MenuAction, SidebarFocus, SIDEBAR_LINE_HEIGHT,
 };
 use crate::termwindow::text_edit::segment_elements;
 use crate::termwindow::theme::{
@@ -374,6 +374,9 @@ impl crate::TermWindow {
             let arrow_width = self
                 .files_text_width(&format!("{} ", icon::CHEVRON_RIGHT))
                 .unwrap_or(0.);
+            // A WSL session gets its own icon; which domains are WSL ones is
+            // the config's to say, as it is for the session form.
+            let domains = crate::sessions::dirs::Domains::wsl_only(&config::configuration());
             for row in &rows[range] {
                 let row_icon = match row.kind {
                     RowKind::Folder { .. } => RowIcon::Folder,
@@ -392,7 +395,12 @@ impl crate::TermWindow {
                                 RowIcon::Ssh
                             }
                             Some(config::keyassignment::SpawnTabDomain::DomainName(name))
-                                if is_wsl_domain(name) =>
+                                if domains.is_wsl(name) =>
+                            {
+                                RowIcon::Wsl
+                            }
+                            Some(config::keyassignment::SpawnTabDomain::DefaultDomain)
+                                if domains.is_wsl("") =>
                             {
                                 RowIcon::Wsl
                             }

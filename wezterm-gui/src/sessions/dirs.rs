@@ -33,6 +33,21 @@ pub struct Domains {
 impl Domains {
     pub fn from_config(config: &config::Config) -> Self {
         Self {
+            remote: config
+                .ssh_domains()
+                .into_iter()
+                .map(|d| d.name)
+                .chain(config.tls_clients.iter().map(|d| d.name.clone()))
+                .collect(),
+            ..Self::wsl_only(config)
+        }
+    }
+
+    /// Only as far as telling WSL domains goes: leaves out the ssh domains,
+    /// which take reading `~/.ssh/config`, for when it is asked often, such
+    /// as every time the tree is drawn.
+    pub fn wsl_only(config: &config::Config) -> Self {
+        Self {
             default: config.default_domain.clone(),
             wsl: config
                 .wsl_domains()
@@ -46,13 +61,13 @@ impl Domains {
                     (name, distro)
                 })
                 .collect(),
-            remote: config
-                .ssh_domains()
-                .into_iter()
-                .map(|d| d.name)
-                .chain(config.tls_clients.iter().map(|d| d.name.clone()))
-                .collect(),
+            remote: vec![],
         }
+    }
+
+    /// Whether `domain` (blank: the default one) is a WSL distribution's.
+    pub fn is_wsl(&self, domain: &str) -> bool {
+        matches!(self.home_of(domain), DirHome::Wsl(_))
     }
 
     /// Where the directory of a session in domain `domain` lives; blank is
@@ -218,6 +233,40 @@ mod test {
         );
         assert_eq!(d.remote, vec!["SSH:web".to_string()]);
         assert_eq!(d.default.as_deref(), Some("WSL:Ubuntu"));
+    }
+
+    #[test]
+    fn whether_a_domain_is_wsl_goes_by_the_config_not_the_name() {
+        let mut d = domains();
+        assert!(d.is_wsl("dev"), "named as the user pleased");
+        assert!(d.is_wsl("WSL:Ubuntu"));
+        assert!(!d.is_wsl("WSL:Gone"), "named like one, but there is none");
+        assert!(!d.is_wsl("local"));
+        assert!(!d.is_wsl("SSH:web"));
+        assert!(!d.is_wsl(""));
+        d.default = Some("dev".to_string());
+        assert!(d.is_wsl(""), "blank is the default domain");
+    }
+
+    #[test]
+    fn wsl_only_reads_no_more_than_it_needs() {
+        let mut config = config::Config::default();
+        config.wsl_domains = Some(vec![config::WslDomain {
+            name: "dev".to_string(),
+            distribution: Some("Ubuntu-22.04".to_string()),
+            username: None,
+            default_cwd: None,
+            default_prog: None,
+        }]);
+        config.ssh_domains = Some(vec![config::SshDomain {
+            name: "SSH:web".to_string(),
+            ..Default::default()
+        }]);
+        config.default_domain = Some("dev".to_string());
+        let d = Domains::wsl_only(&config);
+        assert_eq!(d.wsl, vec![("dev".to_string(), "Ubuntu-22.04".to_string())]);
+        assert_eq!(d.default.as_deref(), Some("dev"));
+        assert!(d.remote.is_empty());
     }
 
     #[test]

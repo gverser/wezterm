@@ -49,13 +49,6 @@ fn id_in_use_elsewhere(id: NodeId) -> bool {
             .is_empty()
 }
 
-/// Whether a session's domain is a WSL distribution (`WSL:Ubuntu`), which
-/// gets its own icon.
-pub fn is_wsl_domain(name: &str) -> bool {
-    name.get(..4)
-        .map_or(false, |prefix| prefix.eq_ignore_ascii_case("wsl:"))
-}
-
 /// The names of the domains there are: a session's 域 must be one of them,
 /// or spawning in it fails.
 fn domain_names() -> Vec<String> {
@@ -1725,14 +1718,6 @@ mod test {
         assert_eq!(SESSIONS_HEADER_ROWS, 2);
         assert_eq!(tree_row_on_screen(0), 2);
         assert_eq!(tree_row_on_screen(5), 7);
-    }
-
-    #[test]
-    fn wsl_sessions_are_told_apart_by_their_domain() {
-        assert!(is_wsl_domain("WSL:Ubuntu"));
-        assert!(is_wsl_domain("wsl:Debian"));
-        assert!(!is_wsl_domain("local"));
-        assert!(!is_wsl_domain("sidebar-ssh:3"));
     }
 
     #[test]
