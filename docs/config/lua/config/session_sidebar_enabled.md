@@ -157,6 +157,12 @@ such as `default_prog`, come from the config's WSL domain for the same
 distribution. *编辑…* opens this form for any entry whose domain is named so,
 including one made earlier as a plain session with 域 `WSL:Ubuntu`.
 
+*在资源管理器中打开*, in the right click menu of an entry that runs in WSL,
+shows in Explorer the folder its terminal is in: the directory its shell has
+`cd`ed to, found as the [file page](#wsl-panes-on-the-file-page) finds it,
+which may take a moment the first time; failing that, the entry's 目录;
+failing that, the root of the distribution.
+
 ### Directory and command templates
 
 In the form of a session that isn't an ssh one, *选择 ▾* beside 域 drops down
@@ -251,6 +257,9 @@ works as it does over ssh: the pane's shell carries its id
   distribution where it leads and goes there, or downloads that file.
 * Uploading over an existing file keeps its mode, and its owner where the
   user may change it, as over sftp.
+* The right click menu has *在资源管理器中打开*: on a folder, it shows the
+  folder in Explorer; on a file, the folder it is in, with the file selected;
+  below the list, the directory shown.
 
 Names that aren't UTF-8 are shown as GBK (bytes that aren't GBK either show as
 �), and can be opened, downloaded, renamed and deleted like any other;
