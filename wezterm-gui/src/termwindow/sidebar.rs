@@ -125,6 +125,8 @@ pub enum MenuAction {
     NewSshSession,
     NewWslSession,
     NewFolder,
+    /// A WSL session: show the folder its terminal is in, in Explorer.
+    OpenInExplorer,
     Rename,
     Edit,
     Delete,
@@ -138,6 +140,7 @@ impl MenuAction {
             Self::NewSshSession => icon::SERVER,
             Self::NewWslSession => icon::LINUX,
             Self::NewFolder => icon::NEW_FOLDER,
+            Self::OpenInExplorer => icon::FOLDER_OPEN,
             Self::Rename => icon::EDIT,
             Self::Edit => icon::SETTINGS,
             Self::Delete => icon::TRASH,
@@ -148,7 +151,7 @@ impl MenuAction {
     pub fn group(&self) -> u8 {
         match self {
             Self::NewSession | Self::NewSshSession | Self::NewWslSession | Self::NewFolder => 0,
-            Self::Rename | Self::Edit => 1,
+            Self::OpenInExplorer | Self::Rename | Self::Edit => 1,
             Self::Delete => 2,
         }
     }
@@ -163,6 +166,7 @@ impl MenuAction {
             Self::NewSshSession => "新建 SSH 会话",
             Self::NewWslSession => "新建 WSL 会话",
             Self::NewFolder => "新建文件夹",
+            Self::OpenInExplorer => "在资源管理器中打开",
             Self::Rename => "重命名",
             Self::Edit => "编辑…",
             Self::Delete => "删除",
@@ -191,6 +195,33 @@ pub struct ContextMenu {
     /// Dropped down from the title row's `+` rather than opened by a right
     /// click, so that pressing `+` again closes it.
     pub from_add_button: bool,
+}
+
+/// The right click menu over a node, given whether it is a WSL session, or
+/// over the empty space below the tree (None).
+fn node_menu_items(wsl_session: Option<bool>) -> Vec<MenuAction> {
+    let mut items = new_session_actions();
+    items.push(MenuAction::NewFolder);
+    if wsl_session == Some(true) {
+        items.push(MenuAction::OpenInExplorer);
+    }
+    // Nothing to rename, edit or delete in empty space.
+    if wsl_session.is_some() {
+        items.extend([MenuAction::Rename, MenuAction::Edit, MenuAction::Delete]);
+    }
+    items
+}
+
+/// The domain and pane of a terminal session `id` has open: the active one
+/// of its first window.
+fn session_pane(id: NodeId) -> Option<(mux::domain::DomainId, mux::pane::PaneId)> {
+    let mux = Mux::get();
+    let window_id = *mux
+        .iter_windows_in_workspace(&id.workspace_name())
+        .first()?;
+    let window = mux.get_window(window_id)?;
+    let pane = window.get_active()?.get_active_pane()?;
+    Some((pane.domain_id(), pane.pane_id()))
 }
 
 /// The kinds of session there are to make, as the title row's `+` drops
@@ -934,12 +965,7 @@ impl super::TermWindow {
     }
 
     fn open_sidebar_menu(&mut self, target: Option<NodeId>, x: f32, y: f32) {
-        let mut items = new_session_actions();
-        items.push(MenuAction::NewFolder);
-        // Nothing to rename, edit or delete in empty space.
-        if target.is_some() {
-            items.extend([MenuAction::Rename, MenuAction::Edit, MenuAction::Delete]);
-        }
+        let items = node_menu_items(target.map(|id| self.is_wsl_session_node(id)));
         self.sidebar.menu = Some(ContextMenu {
             target,
             x,
@@ -958,6 +984,63 @@ impl super::TermWindow {
         let (x, y) = (button.x as f32, (button.y + button.height) as f32);
         self.sidebar.menu = add_menu_after_press(self.sidebar.menu.as_ref(), x, y);
         self.invalidate_sidebar();
+    }
+
+    /// Whether node `id` is a session that runs in WSL.
+    fn is_wsl_session_node(&self, id: NodeId) -> bool {
+        if !cfg!(windows) {
+            return false;
+        }
+        let domain = with_store(|store| match store.tree().find(id).map(|n| &n.kind) {
+            Some(NodeKind::Session { spawn }) => Some(match &spawn.domain {
+                SpawnTabDomain::DomainName(name) => name.clone(),
+                _ => String::new(),
+            }),
+            _ => None,
+        });
+        domain.map_or(false, |domain| {
+            crate::sessions::dirs::Domains::wsl_only(&config::configuration()).is_wsl(&domain)
+        })
+    }
+
+    /// Show the folder WSL session `id`'s terminal is in, in Explorer; see
+    /// `explorer_dir`. Its monitor tells the directory, and is started if it
+    /// isn't running, so the answer may take a moment.
+    fn open_session_in_explorer(&mut self, id: NodeId) {
+        use crate::sessions::wsl::{explorer_dir, open_in_explorer, wsl_target};
+        let spawn = with_store(|store| match store.tree().find(id).map(|n| &n.kind) {
+            Some(NodeKind::Session { spawn }) => Some(spawn.clone()),
+            _ => None,
+        });
+        let Some(spawn) = spawn else {
+            return;
+        };
+        let domain = match &spawn.domain {
+            SpawnTabDomain::DomainName(name) => name.clone(),
+            _ => Mux::get().default_domain().domain_name().to_string(),
+        };
+        let Some(target) = wsl_target(&domain, &config::configuration().wsl_domains()) else {
+            return;
+        };
+        let session_dir = spawn.cwd.map(|p| p.to_string_lossy().into_owned());
+        let Some((domain_id, pane_id)) = session_pane(id) else {
+            open_in_explorer(&explorer_dir(&target, None, session_dir.as_deref()), false);
+            return;
+        };
+        crate::sessions::monitor::ensure_monitor(domain_id);
+        promise::spawn::spawn(async move {
+            let mut shell_dir = None;
+            for _ in 0..15 {
+                shell_dir = crate::sessions::monitor::pane_cwd(domain_id, pane_id);
+                if shell_dir.is_some() {
+                    break;
+                }
+                smol::Timer::after(std::time::Duration::from_millis(200)).await;
+            }
+            let dir = explorer_dir(&target, shell_dir.as_deref(), session_dir.as_deref());
+            open_in_explorer(&dir, false);
+        })
+        .detach();
     }
 
     fn begin_rename(&mut self, id: NodeId) {
@@ -1029,6 +1112,11 @@ impl super::TermWindow {
                     String::new(),
                     SessionSpawn::default(),
                 );
+            }
+            MenuAction::OpenInExplorer => {
+                if let Some(id) = target {
+                    self.open_session_in_explorer(id);
+                }
             }
             MenuAction::Rename => {
                 if let Some(id) = target {
@@ -1740,6 +1828,23 @@ impl super::TermWindow {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn a_wsl_session_can_be_shown_in_explorer() {
+        use MenuAction::*;
+        let mut news = new_session_actions();
+        news.push(NewFolder);
+        let mut wsl = news.clone();
+        wsl.extend([OpenInExplorer, Rename, Edit, Delete]);
+        let mut other = news.clone();
+        other.extend([Rename, Edit, Delete]);
+        assert_eq!(node_menu_items(Some(true)), wsl);
+        assert_eq!(node_menu_items(Some(false)), other);
+        assert_eq!(node_menu_items(None), news);
+        assert_eq!(OpenInExplorer.group(), 1);
+        assert!(!OpenInExplorer.danger());
+        assert_eq!(OpenInExplorer.label(), "在资源管理器中打开");
+    }
 
     #[test]
     fn delete_is_the_only_dangerous_session_menu_item() {

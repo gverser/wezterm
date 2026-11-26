@@ -462,6 +462,19 @@ impl crate::TermWindow {
                     }
                 }
             }
+            (FilesMenuAction::OpenInExplorer, target) => {
+                let Some(conn) = self.files.conns.get(&domain_id) else {
+                    return;
+                };
+                let Remote::Wsl(wsl) = &conn.remote else {
+                    return;
+                };
+                let (path, select) = match target.and_then(|i| self.files_entry(domain_id, i)) {
+                    Some((path, entry)) => (path, !entry.is_dir),
+                    None => (conn.cwd.clone(), false),
+                };
+                crate::sessions::wsl::open_in_explorer(&wsl.windows_path(&path), select);
+            }
             (FilesMenuAction::NewFolder, _) => self.files_new_folder(domain_id),
             (FilesMenuAction::Refresh, _) => self.files_refresh_in(domain_id),
             _ => {}
@@ -905,23 +918,13 @@ impl crate::TermWindow {
     }
 
     fn open_files_menu(&mut self, domain_id: DomainId, target: Option<usize>, x: f32, y: f32) {
-        let items = match target.and_then(|i| self.files_entry(domain_id, i)) {
-            Some((_, entry)) => {
-                let mut items = vec![];
-                if !entry.is_dir {
-                    items.push(FilesMenuAction::Download);
-                }
-                items.extend([
-                    FilesMenuAction::Rename,
-                    FilesMenuAction::Delete,
-                    FilesMenuAction::CopyPath,
-                    FilesMenuAction::NewFolder,
-                    FilesMenuAction::Refresh,
-                ]);
-                items
-            }
-            None => vec![FilesMenuAction::NewFolder, FilesMenuAction::Refresh],
-        };
+        let entry = target.and_then(|i| self.files_entry(domain_id, i));
+        let wsl = self
+            .files
+            .conns
+            .get(&domain_id)
+            .map_or(false, |c| matches!(c.remote, Remote::Wsl(_)));
+        let items = crate::sftp::files_menu_items(entry.as_ref().map(|(_, e)| e), wsl);
         if let Some(conn) = self.files.conns.get_mut(&domain_id) {
             if target.is_some() {
                 conn.selected = target;

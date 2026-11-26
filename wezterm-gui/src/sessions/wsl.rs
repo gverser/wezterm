@@ -114,6 +114,57 @@ pub async fn replace_keeping_mode(
         .map(|_| ())
 }
 
+/// The folder to show in Explorer for a session in `target`: the directory
+/// its shell is in, if known; else its own directory, a Linux path or a
+/// Windows one; else the distribution's root.
+pub fn explorer_dir(
+    target: &WslTarget,
+    shell_dir: Option<&str>,
+    session_dir: Option<&str>,
+) -> PathBuf {
+    if let Some(dir) = shell_dir.filter(|d| d.starts_with('/')) {
+        return target.windows_path(dir);
+    }
+    match session_dir.map(str::trim) {
+        Some(dir) if dir.starts_with('/') => target.windows_path(dir),
+        Some(dir) if crate::sessions::dirs::is_windows_absolute(dir) => PathBuf::from(dir),
+        _ => target.windows_path("/"),
+    }
+}
+
+/// explorer.exe's command line for `path`: the folder itself, or, with
+/// `select`, the folder it is in with it selected. Explorer reads its
+/// command line its own way, so this is passed as it is.
+pub fn explorer_arg(path: &std::path::Path, select: bool) -> String {
+    let text = path.to_string_lossy();
+    let trimmed = text.trim_end_matches('\\');
+    // A bare drive, C:, would be the current directory there.
+    let text = match trimmed.len() == 2 && trimmed.ends_with(':') {
+        true => format!(r"{trimmed}\."),
+        false => trimmed.to_string(),
+    };
+    match select {
+        true => format!(r#"/select,"{text}""#),
+        false => format!(r#""{text}""#),
+    }
+}
+
+/// Show `path` in Explorer: the folder, or with `select` the folder it is in
+/// with it selected.
+pub fn open_in_explorer(path: &std::path::Path, select: bool) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("explorer.exe");
+        cmd.raw_arg(explorer_arg(path, select));
+        if let Err(err) = cmd.spawn() {
+            log::error!("showing {} in Explorer: {err:#}", path.display());
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (path, select);
+}
+
 /// Characters a Linux name may hold that a Windows one can't; WSL lists
 /// each as the private use character this far above it.
 const MOVED_BASE: u32 = 0xF000;
@@ -305,6 +356,59 @@ mod test {
             t.windows_path("/tmp/a:b?c\\d"),
             PathBuf::from("\\\\wsl$\\Ubuntu\\tmp\\a\u{f03a}b\u{f03f}c\u{f05c}d")
         );
+    }
+
+    #[test]
+    fn explorer_shows_where_the_shell_is_else_where_the_session_starts() {
+        let t = target("Ubuntu", None).unwrap();
+        assert_eq!(
+            explorer_dir(&t, Some("/tmp/a b"), Some("/srv")),
+            PathBuf::from(r"\\wsl$\Ubuntu\tmp\a b")
+        );
+        assert_eq!(
+            explorer_dir(&t, Some("/mnt/c/work"), None),
+            PathBuf::from(r"C:\work")
+        );
+        assert_eq!(
+            explorer_dir(&t, None, Some("/srv")),
+            PathBuf::from(r"\\wsl$\Ubuntu\srv")
+        );
+        assert_eq!(
+            explorer_dir(&t, None, Some(r"D:\work")),
+            PathBuf::from(r"D:\work")
+        );
+        // Only the shell can expand ~; a reported "?" means unknown.
+        assert_eq!(
+            explorer_dir(&t, None, Some("~")),
+            PathBuf::from(r"\\wsl$\Ubuntu\")
+        );
+        assert_eq!(
+            explorer_dir(&t, Some("?"), None),
+            PathBuf::from(r"\\wsl$\Ubuntu\")
+        );
+        assert_eq!(
+            explorer_dir(&t, None, None),
+            PathBuf::from(r"\\wsl$\Ubuntu\")
+        );
+    }
+
+    #[test]
+    fn explorer_is_told_the_folder_or_the_file_to_select() {
+        use std::path::Path;
+        assert_eq!(
+            explorer_arg(Path::new(r"\\wsl$\Ubuntu\tmp\a b"), false),
+            r#""\\wsl$\Ubuntu\tmp\a b""#
+        );
+        assert_eq!(
+            explorer_arg(Path::new(r"\\wsl$\Ubuntu\tmp\a b.txt"), true),
+            r#"/select,"\\wsl$\Ubuntu\tmp\a b.txt""#
+        );
+        // A trailing backslash would escape the closing quote.
+        assert_eq!(
+            explorer_arg(Path::new(r"\\wsl$\Ubuntu\"), false),
+            r#""\\wsl$\Ubuntu""#
+        );
+        assert_eq!(explorer_arg(Path::new(r"C:\"), false), r#""C:\.""#);
     }
 
     #[test]

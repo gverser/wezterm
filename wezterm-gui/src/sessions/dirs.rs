@@ -152,7 +152,7 @@ impl Domains {
 
 /// Whether `path` is a Windows path that doesn't depend on a current
 /// directory: on a drive, or on a server.
-fn is_windows_absolute(path: &str) -> bool {
+pub fn is_windows_absolute(path: &str) -> bool {
     let b = path.as_bytes();
     let drive = b.len() >= 3
         && b[0].is_ascii_alphabetic()

@@ -138,6 +138,8 @@ pub enum FilesMenuAction {
     Rename,
     Delete,
     CopyPath,
+    /// In WSL: show the folder, or the file in its folder, in Explorer.
+    OpenInExplorer,
     NewFolder,
     Refresh,
 }
@@ -150,6 +152,7 @@ impl FilesMenuAction {
             Self::Rename => icon::EDIT,
             Self::Delete => icon::TRASH,
             Self::CopyPath => icon::COPY,
+            Self::OpenInExplorer => icon::FOLDER_OPEN,
             Self::NewFolder => icon::NEW_FOLDER,
             Self::Refresh => icon::REFRESH,
         }
@@ -160,7 +163,7 @@ impl FilesMenuAction {
         match self {
             Self::Download => 0,
             Self::Rename | Self::Delete => 1,
-            Self::CopyPath => 2,
+            Self::CopyPath | Self::OpenInExplorer => 2,
             Self::NewFolder | Self::Refresh => 3,
         }
     }
@@ -175,10 +178,33 @@ impl FilesMenuAction {
             Self::Rename => "重命名",
             Self::Delete => "删除",
             Self::CopyPath => "复制路径",
+            Self::OpenInExplorer => "在资源管理器中打开",
             Self::NewFolder => "新建文件夹",
             Self::Refresh => "刷新",
         }
     }
+}
+
+/// The page's right-click menu over `entry`, or over the empty area below
+/// the list; `wsl` when the page is a WSL distribution's, whose files
+/// Explorer can show.
+pub fn files_menu_items(entry: Option<&FileEntry>, wsl: bool) -> Vec<FilesMenuAction> {
+    let mut items = vec![];
+    if let Some(entry) = entry {
+        if !entry.is_dir {
+            items.push(FilesMenuAction::Download);
+        }
+        items.extend([
+            FilesMenuAction::Rename,
+            FilesMenuAction::Delete,
+            FilesMenuAction::CopyPath,
+        ]);
+    }
+    if wsl {
+        items.push(FilesMenuAction::OpenInExplorer);
+    }
+    items.extend([FilesMenuAction::NewFolder, FilesMenuAction::Refresh]);
+    items
 }
 
 pub struct FilesMenu {
@@ -245,12 +271,63 @@ mod test {
     #[test]
     fn the_file_menu_groups_keep_its_order_and_only_delete_is_dangerous() {
         use FilesMenuAction::*;
-        let all = [Download, Rename, Delete, CopyPath, NewFolder, Refresh];
-        assert_eq!(all.map(|a| a.group()), [0, 1, 1, 2, 3, 3]);
+        let all = [
+            Download,
+            Rename,
+            Delete,
+            CopyPath,
+            OpenInExplorer,
+            NewFolder,
+            Refresh,
+        ];
+        assert_eq!(all.map(|a| a.group()), [0, 1, 1, 2, 2, 3, 3]);
         assert_eq!(
             all.map(|a| a.danger()),
-            [false, false, true, false, false, false]
+            [false, false, true, false, false, false, false]
         );
+        assert_eq!(OpenInExplorer.label(), "在资源管理器中打开");
+    }
+
+    #[test]
+    fn explorer_is_offered_only_for_wsl() {
+        use FilesMenuAction::*;
+        let file = FileEntry {
+            name: "a.txt".to_string(),
+            is_dir: false,
+            is_link: false,
+            size: Some(1),
+        };
+        let dir = FileEntry {
+            name: "d".to_string(),
+            is_dir: true,
+            is_link: false,
+            size: None,
+        };
+        assert_eq!(
+            files_menu_items(Some(&file), true),
+            vec![
+                Download,
+                Rename,
+                Delete,
+                CopyPath,
+                OpenInExplorer,
+                NewFolder,
+                Refresh
+            ]
+        );
+        assert_eq!(
+            files_menu_items(Some(&dir), true),
+            vec![Rename, Delete, CopyPath, OpenInExplorer, NewFolder, Refresh]
+        );
+        assert_eq!(
+            files_menu_items(None, true),
+            vec![OpenInExplorer, NewFolder, Refresh]
+        );
+        assert_eq!(
+            files_menu_items(Some(&file), false),
+            vec![Download, Rename, Delete, CopyPath, NewFolder, Refresh]
+        );
+        assert_eq!(files_menu_items(None, false), vec![NewFolder, Refresh]);
     }
 
     #[test]
