@@ -192,8 +192,9 @@ fn lock(state: &Mutex<CacheState>) -> std::sync::MutexGuard<'_, CacheState> {
 }
 
 /// `Command::output`, except that a command still running after `timeout` is
-/// killed and reported as an error rather than waited on for ever.
-fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> anyhow::Result<Output> {
+/// killed and reported as an error rather than waited on for ever. Also for
+/// other uses of wsl.exe, which can hang on a stuck WslService.
+pub fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> anyhow::Result<Output> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -251,14 +252,14 @@ fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> anyhow::Result<O
 /// we did not start would go on waiting on a stuck WslService for good. Before
 /// this, every launch of wezterm-gui against a stuck service left three more of
 /// them behind.
-struct ProcessTree {
-    child: std::process::Child,
+pub struct ProcessTree {
+    pub child: std::process::Child,
     #[cfg(windows)]
     job: Option<job::Job>,
 }
 
 impl ProcessTree {
-    fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
+    pub fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
         let child = cmd.spawn()?;
         Ok(Self {
             #[cfg(windows)]
@@ -267,7 +268,7 @@ impl ProcessTree {
         })
     }
 
-    fn kill(&mut self) {
+    pub fn kill(&mut self) {
         // Closing the job is what ends the processes the child started.
         #[cfg(windows)]
         let _ = self.job.take();
