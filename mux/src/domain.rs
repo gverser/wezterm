@@ -321,6 +321,9 @@ pub struct LocalDomain {
     pty_system: Mutex<Box<dyn PtySystem + Send>>,
     id: DomainId,
     name: String,
+    /// The definition of a WSL domain made outside the config (`with_wsl`);
+    /// one from the config is looked up there, so that a reload applies.
+    wsl: Option<WslDomain>,
 }
 
 impl LocalDomain {
@@ -337,6 +340,9 @@ impl LocalDomain {
     }
 
     fn resolve_wsl_domain(&self) -> Option<WslDomain> {
+        if let Some(wsl) = &self.wsl {
+            return Some(wsl.clone());
+        }
         config::configuration()
             .wsl_domains()
             .iter()
@@ -350,11 +356,21 @@ impl LocalDomain {
             pty_system: Mutex::new(pty_system),
             id,
             name: name.to_string(),
+            wsl: None,
         }
     }
 
     pub fn new_wsl(wsl: WslDomain) -> Result<Self, Error> {
         Self::new(&wsl.name)
+    }
+
+    /// A WSL domain that isn't in the config, such as the one the session
+    /// sidebar makes for a session that logs in as a user of its own: it
+    /// keeps `wsl` rather than looking itself up there.
+    pub fn with_wsl(wsl: WslDomain) -> Result<Self, Error> {
+        let mut domain = Self::new(&wsl.name)?;
+        domain.wsl = Some(wsl);
+        Ok(domain)
     }
 
     pub fn new_exec_domain(exec_domain: ExecDomain) -> anyhow::Result<Self> {
@@ -850,5 +866,34 @@ impl Domain for LocalDomain {
 
     fn state(&self) -> DomainState {
         DomainState::Attached
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn a_wsl_domain_made_outside_the_config_keeps_its_definition() {
+        let wsl = WslDomain {
+            name: "WSL:Ubuntu@root".to_string(),
+            distribution: Some("Ubuntu".to_string()),
+            username: Some("root".to_string()),
+            default_cwd: Some("~".into()),
+            default_prog: None,
+        };
+        let domain = LocalDomain::with_wsl(wsl).unwrap();
+        assert_eq!(domain.domain_name(), "WSL:Ubuntu@root");
+        let resolved = domain
+            .resolve_wsl_domain()
+            .map(|d| (d.name, d.distribution, d.username));
+        assert_eq!(
+            resolved,
+            Some((
+                "WSL:Ubuntu@root".to_string(),
+                Some("Ubuntu".to_string()),
+                Some("root".to_string())
+            ))
+        );
     }
 }
