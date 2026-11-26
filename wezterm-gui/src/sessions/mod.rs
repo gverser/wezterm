@@ -13,6 +13,8 @@ pub use wezterm_sessions::{
 pub mod dirs;
 pub mod forms;
 pub mod monitor;
+#[cfg(test)]
+mod monitor_live_test;
 pub mod monitor_proto;
 pub mod ssh;
 pub mod ssh_probe;

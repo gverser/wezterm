@@ -361,7 +361,8 @@ pub fn ensure_monitor(domain_id: DomainId) {
 
 /// The monitor of a WSL domain: the same script, run by wsl.exe in the
 /// distribution as the domain's user. With no sshd to start from, it reports
-/// every shell there carrying a pane id (see `LocalDomain::fixup_command`).
+/// every shell there carrying a pane id of this process (see
+/// `LocalDomain::fixup_command`).
 fn ensure_wsl_monitor(domain_id: DomainId) {
     let existing = MONITORS.with(|m| m.borrow().get(&domain_id).map(|m| (m.state, m.failed_at)));
     if let Some((state, failed_at)) = existing {
@@ -374,7 +375,8 @@ fn ensure_wsl_monitor(domain_id: DomainId) {
     };
     let instance = start_monitor(domain_id, 0);
 
-    let mut cmd = crate::sessions::wsl::command(&target, &monitor_exec());
+    let owner = std::process::id().to_string();
+    let mut cmd = crate::sessions::wsl::command(&target, &monitor_exec(&owner));
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -412,9 +414,10 @@ fn ensure_wsl_monitor(domain_id: DomainId) {
     read_frames(domain_id, instance, stdout, stderr);
 }
 
-/// What wsl.exe runs for the monitor: a shell reading the script.
-fn monitor_exec() -> [&'static str; 2] {
-    ["sh", "-s"]
+/// What wsl.exe runs for the monitor: a shell reading the script, told
+/// which wezterm process's panes are its own (see `MONITOR_SCRIPT`).
+pub fn monitor_exec(owner: &str) -> [&str; 3] {
+    ["sh", "-s", owner]
 }
 
 /// A new monitor for `domain_id`, starting, with its ticker; its instance.

@@ -18,10 +18,14 @@ use termwiz::cell::unicode_column_width;
 /// in its environment (`RemoteSshDomain` puts it on the command line). The
 /// candidate must descend from the sshd process that owns this channel -- one
 /// sshd process carries all the channels of a connection -- so that another
-/// connection's pane with the same id is not mistaken for ours. The directory
+/// connection's pane with the same id is not mistaken for ours. In WSL, where
+/// there is no sshd, the script is given the id of the wezterm process whose
+/// panes it is to report, and a candidate must carry it as
+/// `WEZTERM_PANE_OWNER_PID` (see `LocalDomain::fixup_command`). The directory
 /// reported is that of the terminal's foreground process group; when it can't
 /// be read (after `su`, say) "?" is printed and the last answer stands.
-pub const MONITOR_SCRIPT: &str = r##"conn=$$
+pub const MONITOR_SCRIPT: &str = r##"owner=$1
+conn=$$
 while :; do
   c=$(cat /proc/$conn/comm 2>/dev/null) || { conn=; break; }
   case "$c" in sshd*) break;; esac
@@ -38,6 +42,9 @@ while :; do
     while IFS= read -r l; do
       pid=${l#/proc/}; pid=${pid%%/*}; pane=${l#*=}
       case "$seen" in *" $pane "*) continue;; esac
+      if [ -n "$owner" ]; then
+        grep -qzxF "WEZTERM_PANE_OWNER_PID=$owner" /proc/$pid/environ 2>/dev/null || continue
+      fi
       if [ -n "$conn" ]; then
         p=$pid; ok=; n=0
         while [ "$p" -gt 1 ] 2>/dev/null && [ $n -lt 16 ]; do
