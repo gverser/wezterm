@@ -1228,9 +1228,9 @@ impl FormModal {
             .unwrap_or_default()
     }
 
-    /// What the field labelled `label` holds; "" if there is none.
-    pub fn value(&self, label: &str) -> String {
-        self.state.borrow().value(label).to_string()
+    /// What `read` makes of the form as it stands.
+    pub fn read<R>(&self, read: impl FnOnce(&FormState) -> R) -> R {
+        read(&self.state.borrow())
     }
 
     /// Say what is wrong with field `field`, from outside.

@@ -5,6 +5,7 @@
 //! These only build and read `FormState`s, so that the field rules can be
 //! tested without a window; `termwindow::sidebar` puts them on screen.
 
+use crate::sessions::dirs::{parse_wsl_session_domain, wsl_session_domain};
 use crate::sessions::ssh::{SshAuth, SshHost};
 use crate::sessions::SessionSpawn;
 use crate::termwindow::form::{DropAction, Dropdown, Field, FormButton, FormState, PickSource};
@@ -187,13 +188,7 @@ pub fn local_form(
     can_browse: bool,
 ) -> FormState {
     let title = if new { "新建会话" } else { "编辑会话" };
-    let source = PickSource(Rc::new(move || template_picks(&templates())));
     let domain_source = PickSource(Rc::new(domains));
-    let command = spawn
-        .args
-        .as_ref()
-        .and_then(|args| shlex::try_join(args.iter().map(|s| s.as_str())).ok())
-        .unwrap_or_default();
     let mut state = FormState::new(
         title,
         vec![
@@ -205,24 +200,8 @@ pub fn local_form(
                 actions: vec![],
                 source: Some(domain_source),
             }),
-            Field::text(
-                "目录",
-                &spawn
-                    .cwd
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default(),
-            ),
-            Field::text("命令", &command).with_dropdown(Dropdown {
-                button: "模板 ▾".to_string(),
-                picks: (source.0)(),
-                empty: "还没有模板".to_string(),
-                actions: vec![
-                    DropAction::new("把当前命令存为模板…", true),
-                    DropAction::new("管理模板…", false),
-                ],
-                source: Some(source),
-            }),
+            directory_field(spawn),
+            command_field(spawn, templates),
         ],
         vec![
             FormButton::Primary("保存".to_string()),
@@ -230,13 +209,164 @@ pub fn local_form(
         ],
     );
     if can_browse {
-        if let Some(dir) = state.index_of("目录") {
-            state
-                .buttons
-                .push(FormButton::Extra("浏览…".to_string(), dir));
-        }
+        add_browse_button(&mut state);
     }
     state
+}
+
+/// 目录, holding where `spawn` starts.
+fn directory_field(spawn: &SessionSpawn) -> Field {
+    Field::text(
+        "目录",
+        &spawn
+            .cwd
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default(),
+    )
+}
+
+/// 命令, holding what `spawn` runs, with the command templates that
+/// `templates` gives to drop down.
+fn command_field(
+    spawn: &SessionSpawn,
+    templates: impl Fn() -> CommandTemplates + 'static,
+) -> Field {
+    let source = PickSource(Rc::new(move || template_picks(&templates())));
+    let command = spawn
+        .args
+        .as_ref()
+        .and_then(|args| shlex::try_join(args.iter().map(|s| s.as_str())).ok())
+        .unwrap_or_default();
+    Field::text("命令", &command).with_dropdown(Dropdown {
+        button: "模板 ▾".to_string(),
+        picks: (source.0)(),
+        empty: "还没有模板".to_string(),
+        actions: vec![
+            DropAction::new("把当前命令存为模板…", true),
+            DropAction::new("管理模板…", false),
+        ],
+        source: Some(source),
+    })
+}
+
+/// "浏览…" beside 目录, to pick it in the folder dialog.
+fn add_browse_button(state: &mut FormState) {
+    if let Some(dir) = state.index_of("目录") {
+        state
+            .buttons
+            .push(FormButton::Extra("浏览…".to_string(), dir));
+    }
+}
+
+/// The form for a WSL session; `new` when it is to be created on saving.
+/// Its distribution is picked from `distros`, the installed ones with the
+/// default first; a blank user is the distribution's default one. The
+/// command and `can_browse` are as for `local_form`.
+pub fn wsl_form(
+    new: bool,
+    name: &str,
+    spawn: &SessionSpawn,
+    distros: Vec<String>,
+    templates: impl Fn() -> CommandTemplates + 'static,
+    can_browse: bool,
+) -> FormState {
+    let title = if new {
+        "新建 WSL 会话"
+    } else {
+        "编辑 WSL 会话"
+    };
+    let (distro, user) = match &spawn.domain {
+        SpawnTabDomain::DomainName(name) => parse_wsl_session_domain(name).unwrap_or_default(),
+        _ => Default::default(),
+    };
+    let distro = if distro.is_empty() {
+        distros.first().cloned().unwrap_or_default()
+    } else {
+        distro
+    };
+    let picks = distros.iter().map(|d| (d.clone(), d.clone())).collect();
+    let mut state = FormState::new(
+        title,
+        vec![
+            Field::text("名称", name),
+            Field::text("发行版", &distro).with_dropdown(Dropdown {
+                button: "选择 ▾".to_string(),
+                picks,
+                empty: "没有装 WSL 发行版".to_string(),
+                actions: vec![],
+                source: None,
+            }),
+            Field::text("用户", &user).with_placeholder("默认用户"),
+            directory_field(spawn),
+            command_field(spawn, templates),
+        ],
+        vec![
+            FormButton::Primary("保存".to_string()),
+            FormButton::Cancel("取消".to_string()),
+        ],
+    );
+    if can_browse {
+        add_browse_button(&mut state);
+    }
+    state
+}
+
+/// What is wrong with a WSL session form; `distros` are the installed
+/// distributions.
+pub fn validate_wsl_form(state: &FormState, distros: &[String]) -> Vec<(usize, String)> {
+    let mut errors = vec![];
+    let distro = state.value("发行版").trim();
+    if let Some(i) = state.index_of("发行版") {
+        if distro.is_empty() {
+            errors.push((i, "发行版不能为空".to_string()));
+        } else if !distros.iter().any(|d| d == distro) {
+            errors.push((i, format!("没有装叫「{distro}」的发行版")));
+        }
+    }
+    let user = state.value("用户").trim();
+    if user.contains(char::is_whitespace) || user.contains('@') {
+        if let Some(i) = state.index_of("用户") {
+            errors.push((i, "用户名不能有空格或 @".to_string()));
+        }
+    }
+    errors.extend(command_errors(state));
+    errors
+}
+
+/// The node name and spawn a WSL session form describes. Call after
+/// validating. A blank name is the distribution's.
+pub fn wsl_form_values(state: &FormState, old: &SessionSpawn) -> (String, SessionSpawn) {
+    let distro = state.value("发行版").trim();
+    let name = match state.value("名称").trim() {
+        "" => distro.to_string(),
+        name => name.to_string(),
+    };
+    (
+        name,
+        SessionSpawn {
+            domain: SpawnTabDomain::DomainName(wsl_session_domain(distro, state.value("用户"))),
+            cwd: cwd_value(state),
+            args: args_value(state),
+            env: old.env.clone(),
+        },
+    )
+}
+
+/// The domain a session form says to start in: 域 in a session form, the
+/// distribution and user in a WSL session form.
+pub fn form_domain(state: &FormState) -> String {
+    match state.index_of("发行版") {
+        Some(_) => wsl_session_domain(state.value("发行版"), state.value("用户")),
+        None => state.value("域").trim().to_string(),
+    }
+}
+
+/// Whether `spawn` is a WSL session's, edited in `wsl_form`: one that names
+/// a distribution as `wsl_session_domain` does.
+pub fn is_wsl_session(spawn: &SessionSpawn) -> bool {
+    matches!(&spawn.domain, SpawnTabDomain::DomainName(name)
+        if parse_wsl_session_domain(name).is_some())
 }
 
 /// The 域 dropdown's picks, from the names of the domains there are and
@@ -272,13 +402,34 @@ pub fn validate_local_form(state: &FormState, domains: &[String]) -> Vec<(usize,
             errors.push((i, format!("没有叫「{domain}」的域")));
         }
     }
-    let command = state.value("命令").trim();
-    if !command.is_empty() && !command_parses(command) {
-        if let Some(i) = state.index_of("命令") {
-            errors.push((i, "命令无法解析".to_string()));
-        }
-    }
+    errors.extend(command_errors(state));
     errors
+}
+
+/// 命令, if it holds something that doesn't split into a program and its
+/// arguments.
+fn command_errors(state: &FormState) -> Option<(usize, String)> {
+    let command = state.value("命令").trim();
+    if command.is_empty() || command_parses(command) {
+        return None;
+    }
+    Some((state.index_of("命令")?, "命令无法解析".to_string()))
+}
+
+/// Where the form says to start: None for the default.
+fn cwd_value(state: &FormState) -> Option<PathBuf> {
+    match state.value("目录").trim() {
+        "" => None,
+        dir => Some(PathBuf::from(dir)),
+    }
+}
+
+/// What the form says to run: None for the default shell.
+fn args_value(state: &FormState) -> Option<Vec<String>> {
+    match state.value("命令").trim() {
+        "" => None,
+        command => shlex::split(command).filter(|a| !a.is_empty()),
+    }
 }
 
 /// The node name and spawn the form describes. Blank fields mean "the
@@ -289,20 +440,12 @@ pub fn local_form_values(state: &FormState, old: &SessionSpawn) -> (String, Sess
         "" => SpawnTabDomain::DefaultDomain,
         name => SpawnTabDomain::DomainName(name.to_string()),
     };
-    let cwd = match state.value("目录").trim() {
-        "" => None,
-        dir => Some(PathBuf::from(dir)),
-    };
-    let args = match state.value("命令").trim() {
-        "" => None,
-        command => shlex::split(command).filter(|a| !a.is_empty()),
-    };
     (
         state.value("名称").trim().to_string(),
         SessionSpawn {
             domain,
-            cwd,
-            args,
+            cwd: cwd_value(state),
+            args: args_value(state),
             env: old.env.clone(),
         },
     )
@@ -879,6 +1022,192 @@ mod test {
         set(&mut state, "域", "nosuch");
         set(&mut state, "命令", "echo \"unterminated");
         assert_eq!(validate_local_form(&state, &known).len(), 2);
+    }
+
+    fn distros() -> Vec<String> {
+        names(&["Ubuntu", "Debian"])
+    }
+
+    #[test]
+    fn a_new_wsl_form_starts_on_the_default_distribution() {
+        let state = wsl_form(
+            true,
+            "",
+            &SessionSpawn::default(),
+            distros(),
+            CommandTemplates::default,
+            true,
+        );
+        assert_eq!(state.title, "新建 WSL 会话");
+        let labels: Vec<&str> = state.fields.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(labels, vec!["名称", "发行版", "用户", "目录", "命令"]);
+        assert_eq!(state.value("发行版"), "Ubuntu");
+        assert_eq!(state.value("用户"), "");
+        let user = state.index_of("用户").unwrap();
+        assert_eq!(state.fields[user].placeholder, "默认用户");
+        let distro = &state.fields[state.index_of("发行版").unwrap()];
+        let dropdown = distro.dropdown.as_ref().expect("a dropdown");
+        assert_eq!(
+            dropdown.picks,
+            vec![
+                ("Ubuntu".to_string(), "Ubuntu".to_string()),
+                ("Debian".to_string(), "Debian".to_string())
+            ]
+        );
+        let command = &state.fields[state.index_of("命令").unwrap()];
+        assert!(
+            command.dropdown.is_some(),
+            "templates, as in a session form"
+        );
+        let dir = state.index_of("目录").unwrap();
+        assert!(state
+            .buttons
+            .contains(&FormButton::Extra("浏览…".to_string(), dir)));
+    }
+
+    #[test]
+    fn an_existing_wsl_session_fills_its_form() {
+        let spawn = SessionSpawn {
+            domain: SpawnTabDomain::DomainName("WSL:Debian@root".to_string()),
+            cwd: Some(PathBuf::from("/srv/app")),
+            args: Some(vec!["htop".to_string(), "-d".to_string(), "5".to_string()]),
+            ..SessionSpawn::default()
+        };
+        let state = wsl_form(
+            false,
+            "app",
+            &spawn,
+            distros(),
+            CommandTemplates::default,
+            false,
+        );
+        assert_eq!(state.title, "编辑 WSL 会话");
+        assert_eq!(state.value("名称"), "app");
+        assert_eq!(state.value("发行版"), "Debian");
+        assert_eq!(state.value("用户"), "root");
+        assert_eq!(state.value("目录"), "/srv/app");
+        assert_eq!(state.value("命令"), "htop -d 5");
+        assert!(!state
+            .buttons
+            .iter()
+            .any(|b| matches!(b, FormButton::Extra(..))));
+    }
+
+    #[test]
+    fn a_wsl_form_wants_an_installed_distribution_and_a_plain_user() {
+        let blank = |state: &mut FormState| {
+            set(state, "发行版", "Ubuntu");
+            set(state, "用户", "");
+            set(state, "命令", "");
+        };
+        let mut state = wsl_form(
+            true,
+            "",
+            &SessionSpawn::default(),
+            distros(),
+            CommandTemplates::default,
+            false,
+        );
+        let distro = state.index_of("发行版").unwrap();
+        let user = state.index_of("用户").unwrap();
+        blank(&mut state);
+        assert!(validate_wsl_form(&state, &distros()).is_empty());
+        set(&mut state, "发行版", " ");
+        assert_eq!(
+            validate_wsl_form(&state, &distros()),
+            vec![(distro, "发行版不能为空".to_string())]
+        );
+        set(&mut state, "发行版", "Arch");
+        assert_eq!(
+            validate_wsl_form(&state, &distros()),
+            vec![(distro, "没有装叫「Arch」的发行版".to_string())]
+        );
+        blank(&mut state);
+        set(&mut state, "用户", "a b");
+        assert_eq!(
+            validate_wsl_form(&state, &distros()),
+            vec![(user, "用户名不能有空格或 @".to_string())]
+        );
+        set(&mut state, "用户", "me@x");
+        assert_eq!(validate_wsl_form(&state, &distros()).len(), 1);
+        blank(&mut state);
+        set(&mut state, "命令", "echo \"unterminated");
+        assert_eq!(
+            validate_wsl_form(&state, &distros()),
+            vec![(state.index_of("命令").unwrap(), "命令无法解析".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_domain_a_form_starts_in_is_its_own_kind() {
+        let mut wsl = wsl_form(
+            true,
+            "",
+            &SessionSpawn::default(),
+            distros(),
+            CommandTemplates::default,
+            false,
+        );
+        assert_eq!(form_domain(&wsl), "WSL:Ubuntu");
+        set(&mut wsl, "发行版", "Debian");
+        set(&mut wsl, "用户", "root");
+        assert_eq!(form_domain(&wsl), "WSL:Debian@root");
+        let spawn = SessionSpawn {
+            domain: SpawnTabDomain::DomainName("SSH:web".to_string()),
+            ..SessionSpawn::default()
+        };
+        let local = local_form(
+            false,
+            "x",
+            &spawn,
+            CommandTemplates::default,
+            Vec::new,
+            false,
+        );
+        assert_eq!(form_domain(&local), "SSH:web");
+    }
+
+    #[test]
+    fn a_wsl_form_saves_its_distribution_and_user_as_the_domain() {
+        let old = SessionSpawn {
+            env: vec![("A".to_string(), "1".to_string())]
+                .into_iter()
+                .collect(),
+            ..SessionSpawn::default()
+        };
+        let mut state = wsl_form(true, "", &old, distros(), CommandTemplates::default, false);
+        set(&mut state, "发行版", " Debian ");
+        set(&mut state, "用户", " root ");
+        set(&mut state, "目录", " /tmp ");
+        set(&mut state, "命令", "ls -la");
+        let (name, spawn) = wsl_form_values(&state, &old);
+        assert_eq!(name, "Debian", "a blank name is the distribution's");
+        assert_eq!(
+            spawn.domain,
+            SpawnTabDomain::DomainName("WSL:Debian@root".to_string())
+        );
+        assert_eq!(spawn.cwd, Some(PathBuf::from("/tmp")));
+        assert_eq!(spawn.args, Some(vec!["ls".to_string(), "-la".to_string()]));
+        assert_eq!(spawn.env, old.env);
+        set(&mut state, "名称", "开发");
+        set(&mut state, "用户", "");
+        set(&mut state, "目录", "");
+        set(&mut state, "命令", "");
+        let (name, spawn) = wsl_form_values(&state, &old);
+        assert_eq!(name, "开发");
+        assert_eq!(
+            spawn.domain,
+            SpawnTabDomain::DomainName("WSL:Debian".to_string())
+        );
+        assert_eq!(spawn.cwd, None);
+        assert_eq!(spawn.args, None);
+        assert!(is_wsl_session(&spawn));
+        assert!(!is_wsl_session(&SessionSpawn::default()));
+        let custom = SessionSpawn {
+            domain: SpawnTabDomain::DomainName("dev".to_string()),
+            ..SessionSpawn::default()
+        };
+        assert!(!is_wsl_session(&custom), "a config domain of its own name");
     }
 
     #[test]

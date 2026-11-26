@@ -59,6 +59,33 @@ fn domain_names() -> Vec<String> {
         .collect()
 }
 
+/// The WSL distributions installed, the default first.
+fn installed_distros() -> Vec<String> {
+    config::WslDomain::default_domains()
+        .into_iter()
+        .filter_map(|d| d.distribution)
+        .collect()
+}
+
+/// Make the domain a sidebar WSL session runs in (see
+/// `wsl_session_domain`), if there isn't one by that name: one with a user
+/// of its own, or one for a distribution that the config's `wsl_domains`
+/// leave out. Any other name is left alone.
+fn ensure_wsl_session_domain(name: &str) -> anyhow::Result<()> {
+    let mux = Mux::get();
+    if mux.get_domain_by_name(name).is_some() {
+        return Ok(());
+    }
+    let configured = config::configuration().wsl_domains();
+    let Some(wsl) = crate::sessions::dirs::wsl_session_definition(name, &configured) else {
+        return Ok(());
+    };
+    let domain: std::sync::Arc<dyn mux::domain::Domain> =
+        std::sync::Arc::new(mux::domain::LocalDomain::with_wsl(wsl)?);
+    mux.add_domain(&domain);
+    Ok(())
+}
+
 /// The 域 dropdown's picks, as the domains now are.
 fn domain_picks_now() -> Vec<(String, String)> {
     let default = Mux::get().default_domain().domain_name().to_string();
@@ -96,6 +123,7 @@ pub enum SidebarFocus {
 pub enum MenuAction {
     NewSession,
     NewSshSession,
+    NewWslSession,
     NewFolder,
     Rename,
     Edit,
@@ -108,6 +136,7 @@ impl MenuAction {
         match self {
             Self::NewSession => icon::TERMINAL,
             Self::NewSshSession => icon::SERVER,
+            Self::NewWslSession => icon::LINUX,
             Self::NewFolder => icon::NEW_FOLDER,
             Self::Rename => icon::EDIT,
             Self::Edit => icon::SETTINGS,
@@ -118,7 +147,7 @@ impl MenuAction {
     /// Creating, then changing, then removing.
     pub fn group(&self) -> u8 {
         match self {
-            Self::NewSession | Self::NewSshSession | Self::NewFolder => 0,
+            Self::NewSession | Self::NewSshSession | Self::NewWslSession | Self::NewFolder => 0,
             Self::Rename | Self::Edit => 1,
             Self::Delete => 2,
         }
@@ -132,6 +161,7 @@ impl MenuAction {
         match self {
             Self::NewSession => "新建会话",
             Self::NewSshSession => "新建 SSH 会话",
+            Self::NewWslSession => "新建 WSL 会话",
             Self::NewFolder => "新建文件夹",
             Self::Rename => "重命名",
             Self::Edit => "编辑…",
@@ -163,9 +193,16 @@ pub struct ContextMenu {
     pub from_add_button: bool,
 }
 
-/// What the title row's `+` drops down. A folder has a button of its own
-/// beside it.
-const ADD_MENU: [MenuAction; 2] = [MenuAction::NewSession, MenuAction::NewSshSession];
+/// The kinds of session there are to make, as the title row's `+` drops
+/// them down and the right click menu begins. A folder has a button of its
+/// own beside the `+`.
+fn new_session_actions() -> Vec<MenuAction> {
+    let mut actions = vec![MenuAction::NewSession, MenuAction::NewSshSession];
+    if cfg!(windows) {
+        actions.push(MenuAction::NewWslSession);
+    }
+    actions
+}
 
 /// The menu after a left press on the title row's `+`, whose bottom left
 /// corner is at (x, y): its own menu, replacing any other, or none when its
@@ -180,7 +217,7 @@ fn add_menu_after_press(open: Option<&ContextMenu>, x: f32, y: f32) -> Option<Co
         target: None,
         x,
         y,
-        items: ADD_MENU.to_vec(),
+        items: new_session_actions(),
         from_add_button: true,
     })
 }
@@ -619,6 +656,15 @@ impl super::TermWindow {
             }
         }
 
+        if let SpawnTabDomain::DomainName(name) = &command.domain {
+            if let Err(err) = ensure_wsl_session_domain(name) {
+                log::error!("failed to prepare WSL session {id}: {err:#}");
+                self.sidebar.failed.insert(id);
+                self.invalidate_sidebar();
+                return;
+            }
+        }
+
         self.sidebar.selected = Some(id);
 
         let workspace = id.workspace_name();
@@ -888,22 +934,12 @@ impl super::TermWindow {
     }
 
     fn open_sidebar_menu(&mut self, target: Option<NodeId>, x: f32, y: f32) {
-        let items = match target {
-            Some(_) => vec![
-                MenuAction::NewSession,
-                MenuAction::NewSshSession,
-                MenuAction::NewFolder,
-                MenuAction::Rename,
-                MenuAction::Edit,
-                MenuAction::Delete,
-            ],
-            // Nothing to rename, edit or delete in empty space.
-            None => vec![
-                MenuAction::NewSession,
-                MenuAction::NewSshSession,
-                MenuAction::NewFolder,
-            ],
-        };
+        let mut items = new_session_actions();
+        items.push(MenuAction::NewFolder);
+        // Nothing to rename, edit or delete in empty space.
+        if target.is_some() {
+            items.extend([MenuAction::Rename, MenuAction::Edit, MenuAction::Delete]);
+        }
         self.sidebar.menu = Some(ContextMenu {
             target,
             x,
@@ -986,6 +1022,14 @@ impl super::TermWindow {
                 let parent = self.insertion_parent(target);
                 self.show_ssh_editor(EditTarget::New { parent });
             }
+            MenuAction::NewWslSession => {
+                let parent = self.insertion_parent(target);
+                self.show_wsl_editor(
+                    EditTarget::New { parent },
+                    String::new(),
+                    SessionSpawn::default(),
+                );
+            }
             MenuAction::Rename => {
                 if let Some(id) = target {
                     self.begin_rename(id);
@@ -1028,6 +1072,8 @@ impl super::TermWindow {
 
         if crate::sessions::ssh::is_ssh_node(id) {
             self.show_ssh_editor(EditTarget::Existing(id));
+        } else if forms::is_wsl_session(&spawn) {
+            self.show_wsl_editor(EditTarget::Existing(id), name, spawn);
         } else {
             self.show_local_editor(EditTarget::Existing(id), name, spawn);
         }
@@ -1061,36 +1107,67 @@ impl super::TermWindow {
         })
         .on_submit(move |state, tw| {
             let (new_name, spawn) = forms::local_form_values(state, &old);
-            match target {
-                EditTarget::Existing(id) => with_store(|store| {
-                    store.mutate(|tree| {
-                        if let Some(node) = tree.find_mut(id) {
-                            if !new_name.is_empty() {
-                                node.name = new_name;
-                            }
-                            if let NodeKind::Session { spawn: s } = &mut node.kind {
-                                *s = spawn;
-                            }
+            let new_name = if new_name.is_empty() {
+                name.clone()
+            } else {
+                new_name
+            };
+            tw.save_session(target, new_name, spawn);
+        });
+        self.open_form(form);
+    }
+
+    /// Store a session from a form: `target` given `name` and `spawn`.
+    fn save_session(&mut self, target: EditTarget, name: String, spawn: SessionSpawn) {
+        match target {
+            EditTarget::Existing(id) => with_store(|store| {
+                store.mutate(|tree| {
+                    if let Some(node) = tree.find_mut(id) {
+                        if !name.is_empty() {
+                            node.name = name;
                         }
-                    })
-                }),
-                EditTarget::New { parent } => {
-                    let name = if new_name.is_empty() {
-                        name.clone()
-                    } else {
-                        new_name
-                    };
-                    let id = with_store(|store| {
-                        store.mutate(|tree| {
-                            tree.add_new(parent, id_in_use_elsewhere, |id| {
-                                SessionNode::session(id, name, spawn)
-                            })
+                        if let NodeKind::Session { spawn: s } = &mut node.kind {
+                            *s = spawn;
+                        }
+                    }
+                })
+            }),
+            EditTarget::New { parent } => {
+                let id = with_store(|store| {
+                    store.mutate(|tree| {
+                        tree.add_new(parent, id_in_use_elsewhere, |id| {
+                            SessionNode::session(id, name, spawn)
                         })
-                    });
-                    tw.sidebar.selected = Some(id);
-                }
+                    })
+                });
+                self.sidebar.selected = Some(id);
             }
-            tw.invalidate_sidebar();
+        }
+        self.invalidate_sidebar();
+    }
+
+    /// The form for a WSL session: a distribution, a user and the rest of a
+    /// session's.
+    fn show_wsl_editor(&mut self, target: EditTarget, name: String, spawn: SessionSpawn) {
+        let old = spawn.clone();
+        let new = matches!(target, EditTarget::New { .. });
+        let form = FormModal::new(forms::wsl_form(
+            new,
+            &name,
+            &spawn,
+            installed_distros(),
+            wezterm_sessions::templates::load_command_templates,
+            crate::sftp::dialogs::can_pick_folders(),
+        ))
+        .validate(|state| forms::validate_wsl_form(state, &installed_distros()))
+        .on_extra(|field, tw| tw.browse_folder_for_form_field(field))
+        .on_drop_action(|field, action, state, tw| {
+            let command = state.fields[field].value.clone();
+            tw.command_template_action(action, &command);
+        })
+        .on_submit(move |state, tw| {
+            let (name, spawn) = forms::wsl_form_values(state, &old);
+            tw.save_session(target, name, spawn);
         });
         self.open_form(form);
     }
@@ -1170,7 +1247,8 @@ impl super::TermWindow {
         let Some(form) = modal.downcast_ref::<FormModal>() else {
             return;
         };
-        let home = Domains::from_config(&config::configuration()).home_of(&form.value("域"));
+        let domain = form.read(forms::form_domain);
+        let home = Domains::from_config(&config::configuration()).home_of(&domain);
         if home == DirHome::Remote {
             form.set_field_error(field, "这个域在远程，目录请直接填写", self);
             return;
@@ -1670,19 +1748,33 @@ mod test {
             assert!(!action.danger(), "{:?}", action);
         }
         assert!(Delete.danger());
+        assert!(!NewWslSession.danger());
         assert_eq!(
-            [NewSession, NewSshSession, NewFolder, Rename, Edit, Delete].map(|a| a.group()),
-            [0, 0, 0, 1, 1, 2]
+            [
+                NewSession,
+                NewSshSession,
+                NewWslSession,
+                NewFolder,
+                Rename,
+                Edit,
+                Delete
+            ]
+            .map(|a| a.group()),
+            [0, 0, 0, 0, 1, 1, 2]
         );
+        assert_eq!(NewWslSession.label(), "新建 WSL 会话");
     }
 
     #[test]
-    fn the_add_button_drops_down_both_kinds_of_session_at_the_top_level() {
+    fn the_add_button_drops_down_every_kind_of_session_at_the_top_level() {
         let menu = add_menu_after_press(None, 180., 30.).expect("a press on + opens its menu");
-        assert_eq!(
-            menu.items,
-            vec![MenuAction::NewSession, MenuAction::NewSshSession]
-        );
+        let mut kinds = vec![MenuAction::NewSession, MenuAction::NewSshSession];
+        // WSL is only there on Windows.
+        if cfg!(windows) {
+            kinds.push(MenuAction::NewWslSession);
+        }
+        assert_eq!(menu.items, kinds);
+        assert_eq!(new_session_actions(), kinds);
         assert_eq!(menu.target, None);
         assert_eq!((menu.x, menu.y), (180., 30.));
         assert!(menu.from_add_button);

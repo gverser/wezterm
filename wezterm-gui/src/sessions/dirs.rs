@@ -30,6 +30,62 @@ pub struct Domains {
     pub remote: Vec<String>,
 }
 
+/// The domain a sidebar WSL session runs in: `WSL:<distribution>`, the one
+/// wezterm makes for each installed distribution, or, for one that logs in
+/// as a user of its own, `WSL:<distribution>@<user>`, which the sidebar
+/// makes when the session opens.
+pub fn wsl_session_domain(distro: &str, user: &str) -> String {
+    match user.trim() {
+        "" => format!("WSL:{}", distro.trim()),
+        user => format!("WSL:{}@{user}", distro.trim()),
+    }
+}
+
+/// The WSL domain to make for a `wsl_session_domain` name there is no
+/// domain for yet, given the configured ones (`wsl_domains`): as the
+/// distribution's own, with the session's user; None for a name that isn't
+/// one of these.
+pub fn wsl_session_definition(
+    name: &str,
+    configured: &[config::WslDomain],
+) -> Option<config::WslDomain> {
+    let (distro, user) = parse_wsl_session_domain(name)?;
+    let distro_of = |d: &config::WslDomain| d.distribution.clone().unwrap_or(d.name.clone());
+    let own = format!("WSL:{distro}");
+    let base = configured
+        .iter()
+        .find(|d| d.name == own && distro_of(d) == distro)
+        .or_else(|| configured.iter().find(|d| distro_of(d) == distro));
+    let mut made = match base {
+        Some(base) => base.clone(),
+        None => config::WslDomain {
+            name: String::new(),
+            distribution: None,
+            username: None,
+            default_cwd: Some("~".into()),
+            default_prog: None,
+        },
+    };
+    made.name = name.to_string();
+    made.distribution = Some(distro);
+    if made.default_cwd.is_none() {
+        made.default_cwd = Some("~".into());
+    }
+    made.username = if user.is_empty() { None } else { Some(user) };
+    Some(made)
+}
+
+/// The (distribution, user) a `wsl_session_domain` name stands for; the
+/// user is blank for the distribution's own default one.
+pub fn parse_wsl_session_domain(name: &str) -> Option<(String, String)> {
+    let rest = name.strip_prefix("WSL:")?;
+    let (distro, user) = rest.rsplit_once('@').unwrap_or((rest, ""));
+    if distro.is_empty() {
+        return None;
+    }
+    Some((distro.to_string(), user.to_string()))
+}
+
 impl Domains {
     pub fn from_config(config: &config::Config) -> Self {
         Self {
@@ -80,6 +136,11 @@ impl Domains {
         };
         if let Some((_, distro)) = self.wsl.iter().find(|(name, _)| name == domain) {
             return DirHome::Wsl(distro.clone());
+        }
+        if let Some((distro, _)) = parse_wsl_session_domain(domain) {
+            if self.wsl.iter().any(|(_, d)| *d == distro) {
+                return DirHome::Wsl(distro);
+            }
         }
         let sidebar_ssh = wezterm_sessions::ssh::node_of_domain_name(domain).is_some();
         if sidebar_ssh || self.remote.iter().any(|name| name == domain) {
@@ -267,6 +328,94 @@ mod test {
         assert_eq!(d.wsl, vec![("dev".to_string(), "Ubuntu-22.04".to_string())]);
         assert_eq!(d.default.as_deref(), Some("dev"));
         assert!(d.remote.is_empty());
+    }
+
+    #[test]
+    fn a_wsl_session_names_its_distribution_and_user() {
+        assert_eq!(wsl_session_domain("Ubuntu", ""), "WSL:Ubuntu");
+        assert_eq!(wsl_session_domain(" Ubuntu ", " root "), "WSL:Ubuntu@root");
+        let pair = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+        assert_eq!(
+            parse_wsl_session_domain("WSL:Ubuntu@root"),
+            pair("Ubuntu", "root")
+        );
+        assert_eq!(parse_wsl_session_domain("WSL:Ubuntu"), pair("Ubuntu", ""));
+        assert_eq!(
+            parse_wsl_session_domain("WSL:Ubuntu-22.04"),
+            pair("Ubuntu-22.04", "")
+        );
+        assert_eq!(parse_wsl_session_domain("WSL:"), None);
+        assert_eq!(parse_wsl_session_domain("WSL:@root"), None);
+        assert_eq!(parse_wsl_session_domain("local"), None);
+        assert_eq!(parse_wsl_session_domain("dev"), None);
+    }
+
+    #[test]
+    fn a_wsl_session_with_a_user_of_its_own_is_wsl_if_its_distribution_is_there() {
+        let d = domains();
+        assert_eq!(d.home_of("WSL:Ubuntu@root"), wsl());
+        assert!(d.is_wsl("WSL:Ubuntu@root"));
+        assert_eq!(d.home_of("WSL:Gone@root"), DirHome::Local);
+        // dev's distribution, under the name a sidebar session gives it.
+        assert_eq!(
+            d.home_of("WSL:Ubuntu-22.04@root"),
+            DirHome::Wsl("Ubuntu-22.04".to_string())
+        );
+    }
+
+    fn config_wsl(name: &str, distro: Option<&str>, user: Option<&str>) -> config::WslDomain {
+        config::WslDomain {
+            name: name.to_string(),
+            distribution: distro.map(str::to_string),
+            username: user.map(str::to_string),
+            default_cwd: Some("~".into()),
+            default_prog: None,
+        }
+    }
+
+    fn summary(d: Option<config::WslDomain>) -> Option<(String, Option<String>, Option<String>)> {
+        d.map(|d| (d.name, d.distribution, d.username))
+    }
+
+    #[test]
+    fn a_wsl_session_domain_is_its_distributions_with_its_own_user() {
+        let some = |a: &str, b: &str, c: Option<&str>| {
+            Some((a.to_string(), Some(b.to_string()), c.map(str::to_string)))
+        };
+        let configured = vec![
+            config_wsl("dev", Some("Ubuntu"), Some("alice")),
+            config_wsl("WSL:Ubuntu", Some("Ubuntu"), None),
+        ];
+        // Settings come from the distribution's own WSL:<name> domain.
+        let mut custom = configured.clone();
+        custom[1].default_prog = Some(vec!["zsh".to_string()]);
+        let made = wsl_session_definition("WSL:Ubuntu@root", &custom).unwrap();
+        assert_eq!(made.default_prog, Some(vec!["zsh".to_string()]));
+        assert_eq!(
+            summary(Some(made)),
+            some("WSL:Ubuntu@root", "Ubuntu", Some("root"))
+        );
+        // Without one of those, from any domain of the distribution, but
+        // as its default user unless one is named.
+        assert_eq!(
+            summary(wsl_session_definition("WSL:Ubuntu", &configured[..1])),
+            some("WSL:Ubuntu", "Ubuntu", None)
+        );
+        // One that leaves the directory out would start where wezterm was
+        // started, on a Windows drive; a session starts at home instead.
+        let mut bare = configured.clone();
+        bare[0].default_cwd = None;
+        let made = wsl_session_definition("WSL:Ubuntu", &bare[..1]).unwrap();
+        assert_eq!(made.default_cwd, Some("~".into()));
+        // A distribution the config doesn't know.
+        let made = wsl_session_definition("WSL:Debian@me", &configured).unwrap();
+        assert_eq!(made.default_cwd, Some("~".into()));
+        assert_eq!(
+            summary(Some(made)),
+            some("WSL:Debian@me", "Debian", Some("me"))
+        );
+        assert_eq!(summary(wsl_session_definition("dev", &configured)), None);
+        assert_eq!(summary(wsl_session_definition("local", &configured)), None);
     }
 
     #[test]
