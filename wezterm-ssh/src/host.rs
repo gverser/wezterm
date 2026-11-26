@@ -33,9 +33,11 @@ impl crate::sessioninner::SessionInner {
         hostname: &str,
         port: u16,
     ) -> anyhow::Result<()> {
-        let key = sess
-            .get_server_public_key()?
-            .get_public_key_hash_hexa(libssh_rs::PublicKeyHashType::Sha256)?;
+        let key = openssh_sha256(
+            &sess
+                .get_server_public_key()?
+                .get_public_key_hash(libssh_rs::PublicKeyHashType::Sha256)?,
+        );
 
         match sess.is_known_server()? {
             libssh_rs::KnownHosts::Ok => Ok(()),
@@ -128,14 +130,7 @@ impl crate::sessioninner::SessionInner {
 
             let fingerprint = sess
                 .host_key_hash(ssh2::HashType::Sha256)
-                .map(|fingerprint| {
-                    use base64::Engine;
-                    let engine = base64::engine::general_purpose::GeneralPurpose::new(
-                        &base64::alphabet::STANDARD,
-                        base64::engine::general_purpose::NO_PAD,
-                    );
-                    format!("SHA256:{}", engine.encode(fingerprint))
-                })
+                .map(openssh_sha256)
                 .or_else(|| {
                     // Querying for the Sha256 can fail if for example we were linked
                     // against libssh < 1.9, so let's fall back to Sha1 in that case.
@@ -205,5 +200,38 @@ impl crate::sessioninner::SessionInner {
         }
 
         Ok(())
+    }
+}
+
+/// A host key's SHA256 hash as OpenSSH writes it, `SHA256:` and the hash in
+/// base64 without padding, so that it can be checked against what
+/// `ssh-keygen -lf` or the server's admin says.
+pub(crate) fn openssh_sha256(hash: &[u8]) -> String {
+    use base64::Engine;
+    let engine = base64::engine::general_purpose::GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        base64::engine::general_purpose::NO_PAD,
+    );
+    format!("SHA256:{}", engine.encode(hash))
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn a_fingerprint_reads_as_openssh_writes_it() {
+        // A host key whose fingerprint its server gave as
+        // SHA256:zaFYQQpnb6M2vsrOBQWMu0ThFQdfkqjgCj8gf4cVsag, and libssh as
+        // cd:a1:58:41:0a:67:...
+        let hash = [
+            0xcd, 0xa1, 0x58, 0x41, 0x0a, 0x67, 0x6f, 0xa3, 0x36, 0xbe, 0xca, 0xce, 0x05, 0x05,
+            0x8c, 0xbb, 0x44, 0xe1, 0x15, 0x07, 0x5f, 0x92, 0xa8, 0xe0, 0x0a, 0x3f, 0x20, 0x7f,
+            0x87, 0x15, 0xb1, 0xa8,
+        ];
+        assert_eq!(
+            openssh_sha256(&hash),
+            "SHA256:zaFYQQpnb6M2vsrOBQWMu0ThFQdfkqjgCj8gf4cVsag"
+        );
     }
 }
