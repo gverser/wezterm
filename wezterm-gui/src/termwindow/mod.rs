@@ -2246,14 +2246,17 @@ impl TermWindow {
         result
     }
 
-    /// The sidebar ssh domain whose status the bar should show: that of the
-    /// active pane, when the bar is enabled.
-    pub fn status_bar_domain(&self) -> Option<mux::domain::DomainId> {
+    /// The domain whose status the bar should show, a sidebar ssh one or a
+    /// WSL one, and which of those it is: that of the active pane, when the
+    /// bar is enabled.
+    pub fn status_bar_domain(
+        &self,
+    ) -> Option<(mux::domain::DomainId, crate::sessions::monitor::BarSource)> {
         if !self.config.ssh_status_bar_enabled {
             return None;
         }
-        let pane = self.get_active_pane_no_overlay()?;
-        crate::sessions::ssh::ssh_domain_of_pane(&*pane).map(|(_, domain)| domain)
+        let domain = self.get_active_pane_no_overlay()?.domain_id();
+        crate::sessions::monitor::bar_source(domain).map(|source| (domain, source))
     }
 
     /// Height of the status bar band, or 0 while it is hidden.
@@ -2273,7 +2276,7 @@ impl TermWindow {
     fn sync_status_bar(&mut self) {
         let wanted = crate::sessions::monitor::wants_status_bar(
             self.config.ssh_status_bar_enabled,
-            self.status_bar_domain().is_some(),
+            self.status_bar_domain().map(|(_, source)| source),
         );
         if wanted == self.status_bar_shown || self.status_bar_pending {
             return;
@@ -2286,7 +2289,7 @@ impl TermWindow {
             tw.status_bar_pending = false;
             let wanted = crate::sessions::monitor::wants_status_bar(
                 tw.config.ssh_status_bar_enabled,
-                tw.status_bar_domain().is_some(),
+                tw.status_bar_domain().map(|(_, source)| source),
             );
             if wanted != tw.status_bar_shown {
                 tw.status_bar_shown = wanted;

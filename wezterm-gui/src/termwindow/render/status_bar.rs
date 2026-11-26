@@ -1,8 +1,8 @@
-//! The ssh status bar: one row under the terminal area showing the server
-//! the active pane is connected to.
+//! The status bar: one row under the terminal area showing the server the
+//! active pane is connected to over ssh, or the WSL distribution it runs in.
 
 use crate::sessions::monitor::{
-    age_text, bar_text, ensure_monitor, is_authenticated, monitor_view, BarText,
+    age_text, bar_text, ensure_monitor, is_authenticated, logged_in, monitor_view, BarText,
 };
 use crate::sessions::monitor_proto::{status_segments, Level, SegmentKind};
 use crate::termwindow::box_model::*;
@@ -61,7 +61,7 @@ impl crate::TermWindow {
     }
 
     pub fn paint_status_bar(&mut self) -> anyhow::Result<()> {
-        let Some(domain_id) = self.status_bar_domain() else {
+        let Some((domain_id, source)) = self.status_bar_domain() else {
             return Ok(());
         };
         ensure_monitor(domain_id);
@@ -95,7 +95,7 @@ impl crate::TermWindow {
         let view = monitor_view(domain_id);
         let text = bar_text(
             pane_ended,
-            is_authenticated(domain_id),
+            logged_in(source, is_authenticated(domain_id)),
             view.as_ref(),
             Instant::now(),
         );

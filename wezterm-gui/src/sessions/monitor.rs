@@ -146,10 +146,38 @@ fn lossy_lines<R: BufRead>(mut reader: R) -> impl Iterator<Item = String> {
     })
 }
 
-/// The status bar shows for panes opened from a sidebar ssh node, and only
-/// when it is enabled.
-pub fn wants_status_bar(enabled: bool, pane_is_sidebar_ssh: bool) -> bool {
-    enabled && pane_is_sidebar_ssh
+/// What a pane's status bar reports on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarSource {
+    /// The sidebar ssh connection the pane was opened on.
+    Ssh,
+    /// The WSL distribution the pane runs in.
+    Wsl,
+}
+
+/// What the status bar of a pane in domain `domain_id` reports on, if it
+/// has one: a sidebar ssh connection, or a WSL distribution.
+pub fn bar_source(domain_id: DomainId) -> Option<BarSource> {
+    let domain = Mux::get().get_domain(domain_id)?;
+    if crate::sessions::ssh::node_of_domain_name(domain.domain_name()).is_some() {
+        return Some(BarSource::Ssh);
+    }
+    crate::sessions::wsl::target_of_domain(domain_id).map(|_| BarSource::Wsl)
+}
+
+/// The status bar shows for panes opened from a sidebar ssh node and for
+/// panes in WSL, and only when it is enabled.
+pub fn wants_status_bar(enabled: bool, source: Option<BarSource>) -> bool {
+    enabled && source.is_some()
+}
+
+/// Whether there is nothing left to log into before numbers can come: an
+/// ssh connection must have authenticated; a WSL distribution has no login.
+pub fn logged_in(source: BarSource, ssh_authenticated: bool) -> bool {
+    match source {
+        BarSource::Ssh => ssh_authenticated,
+        BarSource::Wsl => true,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -799,10 +827,23 @@ mod test {
     }
 
     #[test]
-    fn status_bar_only_for_sidebar_ssh_panes() {
-        assert!(wants_status_bar(true, true));
-        assert!(!wants_status_bar(true, false));
-        assert!(!wants_status_bar(false, true));
-        assert!(!wants_status_bar(false, false));
+    fn status_bar_only_for_sidebar_ssh_and_wsl_panes() {
+        assert!(wants_status_bar(true, Some(BarSource::Ssh)));
+        assert!(wants_status_bar(true, Some(BarSource::Wsl)));
+        assert!(!wants_status_bar(true, None));
+        assert!(!wants_status_bar(false, Some(BarSource::Ssh)));
+        assert!(!wants_status_bar(false, Some(BarSource::Wsl)));
+    }
+
+    #[test]
+    fn a_wsl_pane_has_no_login_to_wait_for() {
+        let now = Instant::now();
+        assert!(logged_in(BarSource::Wsl, false));
+        assert!(!logged_in(BarSource::Ssh, false));
+        assert!(logged_in(BarSource::Ssh, true));
+        assert_eq!(
+            bar_text(false, logged_in(BarSource::Wsl, false), None, now),
+            BarText::Fetching
+        );
     }
 }
