@@ -109,11 +109,10 @@ pub fn can_pick_files() -> bool {
     cfg!(windows)
 }
 
-/// Where a folder dialog opens: the folder `typed` names, if it names one.
+/// Where a folder dialog opens: the first of `starts` that is a folder.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-fn start_folder(typed: &str, is_dir: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-    let path = PathBuf::from(typed.trim());
-    (!typed.trim().is_empty() && is_dir(&path)).then_some(path)
+fn first_folder(starts: Vec<PathBuf>, is_dir: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    starts.into_iter().find(|p| is_dir(p))
 }
 
 /// What an IFileDialog's Show returning `hresult` means: Some(true) for
@@ -134,13 +133,18 @@ pub fn can_pick_folders() -> bool {
     cfg!(windows)
 }
 
-/// A folder picked in the system's folder dialog, which opens at the folder
-/// `typed` names, if any; None when it is cancelled.
+/// A folder picked in the system's folder dialog, which opens at the first
+/// of `starts` that is a folder; None when it is cancelled.
+///
+/// Looking is done off the gui thread: `\\wsl$\...` can take seconds while
+/// WSL starts up.
 #[cfg(windows)]
-pub async fn pick_folder(owner: Owner, typed: String) -> Result<Option<PathBuf>, String> {
-    let start = start_folder(&typed, |p| p.is_dir());
-    let picked =
-        promise::spawn::spawn_into_new_thread(move || Ok(win::pick_folder(owner, start))).await;
+pub async fn pick_folder(owner: Owner, starts: Vec<PathBuf>) -> Result<Option<PathBuf>, String> {
+    let picked = promise::spawn::spawn_into_new_thread(move || {
+        let start = first_folder(starts, |p| p.is_dir());
+        Ok(win::pick_folder(owner, start))
+    })
+    .await;
     match picked {
         Ok(result) => result,
         Err(err) => {
@@ -151,7 +155,7 @@ pub async fn pick_folder(owner: Owner, typed: String) -> Result<Option<PathBuf>,
 }
 
 #[cfg(not(windows))]
-pub async fn pick_folder(_owner: Owner, _typed: String) -> Result<Option<PathBuf>, String> {
+pub async fn pick_folder(_owner: Owner, _starts: Vec<PathBuf>) -> Result<Option<PathBuf>, String> {
     Ok(None)
 }
 
@@ -420,17 +424,20 @@ mod test {
     }
 
     #[test]
-    fn a_folder_dialog_opens_at_the_folder_typed_if_there_is_one() {
+    fn a_folder_dialog_opens_at_the_first_start_that_is_a_folder() {
         use std::path::{Path, PathBuf};
-        let dirs = |p: &Path| p == Path::new(r"D:\work") || p == Path::new("D:/a b");
+        let dirs = |p: &Path| p == Path::new(r"D:\work") || p == Path::new(r"\wsl$\Ubuntu\");
+        let work = PathBuf::from(r"D:\work");
+        let gone = PathBuf::from(r"D:\gone");
+        let root = PathBuf::from(r"\wsl$\Ubuntu\");
+        assert_eq!(first_folder(vec![work.clone()], dirs), Some(work.clone()));
         assert_eq!(
-            start_folder(r" D:\work ", dirs),
-            Some(PathBuf::from(r"D:\work"))
+            first_folder(vec![gone.clone(), root.clone()], dirs),
+            Some(root.clone())
         );
-        assert_eq!(start_folder("D:/a b", dirs), Some(PathBuf::from("D:/a b")));
-        assert_eq!(start_folder("", dirs), None);
-        assert_eq!(start_folder("   ", dirs), None);
-        assert_eq!(start_folder(r"D:\gone", dirs), None);
+        assert_eq!(first_folder(vec![work.clone(), root], dirs), Some(work));
+        assert_eq!(first_folder(vec![gone], dirs), None);
+        assert_eq!(first_folder(vec![], dirs), None);
     }
 
     #[test]

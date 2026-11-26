@@ -14,22 +14,40 @@ pub struct ListRow {
     pub detail: String,
 }
 
+/// What an action needs of the selection; it is off without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Needs {
+    Nothing,
+    /// A selected row, which it acts on.
+    Selection,
+    /// A selected row with one above it, e.g. to move it up.
+    RowAbove,
+    /// A selected row with one below it.
+    RowBelow,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ListAction {
     pub label: String,
-    /// Acts on the selected row, so is off while there is none.
-    pub needs_selection: bool,
-    /// The key that does it, besides its button.
+    pub needs: Needs,
+    /// The key that does it, besides its button, held with `mods`.
     pub key: Option<KeyCode>,
+    pub mods: KeyModifiers,
 }
 
 impl ListAction {
-    pub fn new(label: &str, needs_selection: bool, key: Option<KeyCode>) -> Self {
+    pub fn new(label: &str, needs: Needs, key: Option<KeyCode>) -> Self {
         Self {
             label: label.to_string(),
-            needs_selection,
+            needs,
             key,
+            mods: KeyModifiers::NONE,
         }
+    }
+
+    /// Its key is pressed with `mods` held.
+    pub fn with_mods(self, mods: KeyModifiers) -> Self {
+        Self { mods, ..self }
     }
 }
 
@@ -121,13 +139,28 @@ impl ListState {
     }
 
     pub fn action_enabled(&self, n: usize) -> bool {
-        self.actions
-            .get(n)
-            .map_or(false, |a| !a.needs_selection || self.selected.is_some())
+        let Some(action) = self.actions.get(n) else {
+            return false;
+        };
+        match (action.needs, self.selected) {
+            (Needs::Nothing, _) => true,
+            (_, None) => false,
+            (Needs::Selection, Some(_)) => true,
+            (Needs::RowAbove, Some(i)) => i > 0,
+            (Needs::RowBelow, Some(i)) => i + 1 < self.rows.len(),
+        }
     }
 
     /// What `key` does: None when it does nothing.
     pub fn key(&mut self, key: &KeyCode, mods: KeyModifiers) -> Option<ListKey> {
+        // An action's own key comes first: Alt+↑ is not ↑.
+        if let Some(n) = self
+            .actions
+            .iter()
+            .position(|a| a.key.as_ref() == Some(key) && a.mods == mods)
+        {
+            return self.action_enabled(n).then_some(ListKey::Action(n));
+        }
         if mods != KeyModifiers::NONE {
             return None;
         }
@@ -141,12 +174,7 @@ impl ListState {
                 Some(ListKey::Moved)
             }
             KeyCode::Escape => Some(ListKey::Close),
-            key => self
-                .actions
-                .iter()
-                .position(|a| a.key.as_ref() == Some(key))
-                .filter(|n| self.action_enabled(*n))
-                .map(ListKey::Action),
+            _ => None,
         }
     }
 }
@@ -538,9 +566,13 @@ mod test {
             None,
             "还没有模板",
             vec![
-                ListAction::new("新建", false, Some(KeyCode::Insert)),
-                ListAction::new("编辑", true, Some(KeyCode::Enter)),
-                ListAction::new("删除", true, Some(KeyCode::Delete)),
+                ListAction::new("新建", Needs::Nothing, Some(KeyCode::Insert)),
+                ListAction::new("编辑", Needs::Selection, Some(KeyCode::Enter)),
+                ListAction::new("删除", Needs::Selection, Some(KeyCode::Delete)),
+                ListAction::new("上移", Needs::RowAbove, Some(KeyCode::UpArrow))
+                    .with_mods(KeyModifiers::ALT),
+                ListAction::new("下移", Needs::RowBelow, Some(KeyCode::DownArrow))
+                    .with_mods(KeyModifiers::ALT),
             ],
         )
     }
@@ -623,6 +655,41 @@ mod test {
         let mut empty = list(0);
         assert_eq!(empty.key(&KeyCode::Enter, NONE), None);
         assert_eq!(empty.key(&KeyCode::Insert, NONE), Some(ListKey::Action(0)));
+    }
+
+    #[test]
+    fn moving_a_row_is_off_at_its_end() {
+        let mut l = list(3);
+        assert!(!l.action_enabled(3), "the first row can't go up");
+        assert!(l.action_enabled(4));
+        l.select(1);
+        assert!(l.action_enabled(3));
+        assert!(l.action_enabled(4));
+        l.select(2);
+        assert!(l.action_enabled(3));
+        assert!(!l.action_enabled(4), "the last row can't go down");
+        assert!(!list(0).action_enabled(3));
+        assert!(!list(0).action_enabled(4));
+        assert!(!list(1).action_enabled(3));
+        assert!(!list(1).action_enabled(4));
+    }
+
+    #[test]
+    fn a_key_held_with_a_modifier_does_its_action() {
+        let alt = KeyModifiers::ALT;
+        let mut l = list(3);
+        l.select(1);
+        assert_eq!(l.key(&KeyCode::UpArrow, alt), Some(ListKey::Action(3)));
+        assert_eq!(l.key(&KeyCode::DownArrow, alt), Some(ListKey::Action(4)));
+        assert_eq!(l.selected, Some(1), "the action moves it, not the key");
+        // Without the modifier the arrows still move the selection.
+        assert_eq!(l.key(&KeyCode::UpArrow, NONE), Some(ListKey::Moved));
+        assert_eq!(l.selected, Some(0));
+        // At the top, up does nothing, and isn't taken for a plain arrow.
+        assert_eq!(l.key(&KeyCode::UpArrow, alt), None);
+        assert_eq!(l.selected, Some(0));
+        // Nor is a plain key taken for one held with a modifier.
+        assert_eq!(l.key(&KeyCode::Enter, alt), None);
     }
 
     #[test]

@@ -7,12 +7,13 @@
 
 use crate::sessions::ssh::{SshAuth, SshHost};
 use crate::sessions::SessionSpawn;
-use crate::termwindow::form::{DropAction, Dropdown, Field, FormButton, FormState};
-use crate::termwindow::list_modal::{ListAction, ListRow, ListState};
+use crate::termwindow::form::{DropAction, Dropdown, Field, FormButton, FormState, PickSource};
+use crate::termwindow::list_modal::{ListAction, ListRow, ListState, Needs};
 use config::keyassignment::SpawnTabDomain;
 use std::path::PathBuf;
+use std::rc::Rc;
 use wezterm_sessions::{CommandTemplate, CommandTemplates, TemplateError};
-use wezterm_term::KeyCode;
+use wezterm_term::{KeyCode, KeyModifiers};
 
 pub const SSH_FIELDS: [&str; 7] = [
     "名称",
@@ -172,16 +173,18 @@ pub fn template_picks(templates: &CommandTemplates) -> Vec<(String, String)> {
 }
 
 /// The form for a local session; `new` when it is to be created on saving.
-/// Its command can be filled in from `templates`; `can_browse` when there
+/// Its command can be filled in from the templates `templates` gives, which
+/// it asks for again each time its list drops down; `can_browse` when there
 /// is a folder dialog to fill the directory in from.
 pub fn local_form(
     new: bool,
     name: &str,
     spawn: &SessionSpawn,
-    templates: &CommandTemplates,
+    templates: impl Fn() -> CommandTemplates + 'static,
     can_browse: bool,
 ) -> FormState {
     let title = if new { "新建会话" } else { "编辑会话" };
+    let source = PickSource(Rc::new(move || template_picks(&templates())));
     let command = spawn
         .args
         .as_ref()
@@ -202,12 +205,13 @@ pub fn local_form(
             ),
             Field::text("命令", &command).with_dropdown(Dropdown {
                 button: "模板 ▾".to_string(),
-                picks: template_picks(templates),
+                picks: (source.0)(),
                 empty: "还没有模板".to_string(),
                 actions: vec![
                     DropAction::new("把当前命令存为模板…", true),
                     DropAction::new("管理模板…", false),
                 ],
+                source: Some(source),
             }),
         ],
         vec![
@@ -320,6 +324,8 @@ pub fn template_form_values(state: &FormState) -> CommandTemplate {
 pub const LIST_NEW: usize = 0;
 pub const LIST_EDIT: usize = 1;
 pub const LIST_DELETE: usize = 2;
+pub const LIST_UP: usize = 3;
+pub const LIST_DOWN: usize = 4;
 
 /// The dialog the templates are managed in, with row `selected` selected.
 pub fn template_list(templates: &CommandTemplates, selected: Option<usize>) -> ListState {
@@ -337,12 +343,16 @@ pub fn template_list(templates: &CommandTemplates, selected: Option<usize>) -> L
         selected,
         "还没有模板，点「新建」添加",
         vec![
-            ListAction::new("新建", false, Some(KeyCode::Insert)),
-            ListAction::new("编辑", true, Some(KeyCode::Enter)),
-            ListAction::new("删除", true, Some(KeyCode::Delete)),
+            ListAction::new("新建", Needs::Nothing, Some(KeyCode::Insert)),
+            ListAction::new("编辑", Needs::Selection, Some(KeyCode::Enter)),
+            ListAction::new("删除", Needs::Selection, Some(KeyCode::Delete)),
+            ListAction::new("上移", Needs::RowAbove, Some(KeyCode::UpArrow))
+                .with_mods(KeyModifiers::ALT),
+            ListAction::new("下移", Needs::RowBelow, Some(KeyCode::DownArrow))
+                .with_mods(KeyModifiers::ALT),
         ],
     );
-    list.hint = "↑↓ 选择　Enter 编辑　Delete 删除　Insert 新建　Esc 关闭".to_string();
+    list.hint = "↑↓ 选择　Alt+↑↓ 移动　Enter 编辑　Delete 删除　Insert 新建　Esc 关闭".to_string();
     list
 }
 
@@ -398,6 +408,7 @@ pub fn confirm_form(title: &str, message: &str, ok: &str) -> FormState {
 mod test {
     use super::*;
     use config::keyassignment::SpawnTabDomain;
+    use std::cell::RefCell;
     use std::path::PathBuf;
 
     fn saved() -> SshHost {
@@ -544,7 +555,7 @@ mod test {
                 .into_iter()
                 .collect(),
         };
-        let mut state = local_form(false, "casb", &old, &CommandTemplates::default(), true);
+        let mut state = local_form(false, "casb", &old, CommandTemplates::default, true);
         assert_eq!(state.value("域"), "main");
         assert_eq!(state.value("目录"), "D:/work");
         assert_eq!(state.value("命令"), "bash");
@@ -566,13 +577,12 @@ mod test {
     #[test]
     fn a_local_form_is_titled_for_what_it_does() {
         let spawn = SessionSpawn::default();
-        let none = CommandTemplates::default();
         assert_eq!(
-            local_form(true, "新建会话", &spawn, &none, true).title,
+            local_form(true, "新建会话", &spawn, CommandTemplates::default, true).title,
             "新建会话"
         );
         assert_eq!(
-            local_form(false, "casb", &spawn, &none, true).title,
+            local_form(false, "casb", &spawn, CommandTemplates::default, true).title,
             "编辑会话"
         );
     }
@@ -583,7 +593,7 @@ mod test {
             false,
             "x",
             &SessionSpawn::default(),
-            &CommandTemplates::default(),
+            CommandTemplates::default,
             true,
         );
         set(&mut state, "命令", "echo \"unterminated");
@@ -656,13 +666,7 @@ mod test {
 
     #[test]
     fn the_command_can_be_picked_from_the_templates() {
-        let state = local_form(
-            true,
-            "新建会话",
-            &SessionSpawn::default(),
-            &templates(),
-            true,
-        );
+        let state = local_form(true, "新建会话", &SessionSpawn::default(), templates, true);
         let field = &state.fields[state.index_of("命令").unwrap()];
         let dropdown = field.dropdown.as_ref().expect("a dropdown");
         assert_eq!(dropdown.button, "模板 ▾");
@@ -692,9 +696,36 @@ mod test {
     }
 
     #[test]
+    fn the_templates_are_read_again_each_time_the_list_drops_down() {
+        let store = Rc::new(RefCell::new(CommandTemplates::default()));
+        let from = Rc::clone(&store);
+        let mut state = local_form(
+            true,
+            "新建会话",
+            &SessionSpawn::default(),
+            move || from.borrow().clone(),
+            true,
+        );
+        let command = state.index_of("命令").unwrap();
+        let picks = |state: &FormState| {
+            state.fields[command]
+                .dropdown
+                .as_ref()
+                .unwrap()
+                .picks
+                .clone()
+        };
+        assert_eq!(picks(&state), vec![]);
+        // Added in another window while this form is up.
+        *store.borrow_mut() = templates();
+        state.open_dropdown(command);
+        assert_eq!(picks(&state), template_picks(&templates()));
+    }
+
+    #[test]
     fn the_directory_has_a_browse_button_when_there_is_a_folder_dialog() {
         let spawn = SessionSpawn::default();
-        let state = local_form(true, "新建会话", &spawn, &templates(), true);
+        let state = local_form(true, "新建会话", &spawn, templates, true);
         let dir = state.index_of("目录").unwrap();
         assert!(
             state
@@ -703,7 +734,7 @@ mod test {
             "{:?}",
             state.buttons
         );
-        let state = local_form(true, "新建会话", &spawn, &templates(), false);
+        let state = local_form(true, "新建会话", &spawn, templates, false);
         assert!(!state
             .buttons
             .iter()
@@ -792,20 +823,31 @@ mod test {
         assert_eq!(list.empty, "还没有模板，点「新建」添加");
         assert_eq!(
             list.actions[LIST_NEW],
-            ListAction::new("新建", false, Some(KeyCode::Insert))
+            ListAction::new("新建", Needs::Nothing, Some(KeyCode::Insert))
         );
         assert_eq!(
             list.actions[LIST_EDIT],
-            ListAction::new("编辑", true, Some(KeyCode::Enter))
+            ListAction::new("编辑", Needs::Selection, Some(KeyCode::Enter))
         );
         assert_eq!(
             list.actions[LIST_DELETE],
-            ListAction::new("删除", true, Some(KeyCode::Delete))
+            ListAction::new("删除", Needs::Selection, Some(KeyCode::Delete))
         );
+        assert_eq!(
+            list.actions[LIST_UP],
+            ListAction::new("上移", Needs::RowAbove, Some(KeyCode::UpArrow))
+                .with_mods(KeyModifiers::ALT)
+        );
+        assert_eq!(
+            list.actions[LIST_DOWN],
+            ListAction::new("下移", Needs::RowBelow, Some(KeyCode::DownArrow))
+                .with_mods(KeyModifiers::ALT)
+        );
+        assert_eq!(list.actions.len(), 5);
         assert_eq!(list.close, "关闭");
         assert_eq!(
             list.hint,
-            "↑↓ 选择　Enter 编辑　Delete 删除　Insert 新建　Esc 关闭"
+            "↑↓ 选择　Alt+↑↓ 移动　Enter 编辑　Delete 删除　Insert 新建　Esc 关闭"
         );
     }
 

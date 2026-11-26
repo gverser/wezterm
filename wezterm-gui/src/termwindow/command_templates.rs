@@ -22,17 +22,13 @@ type Done = Rc<dyn Fn(&mut TermWindow, Option<String>)>;
 
 impl TermWindow {
     /// Carry out action `action` of the session form's command dropdown;
-    /// the form is the modal that is up, `field` its command field.
-    pub(crate) fn command_template_action(&mut self, field: usize, action: usize, command: &str) {
+    /// the form is the modal that is up, `command` what its command field
+    /// holds. Its list reads the templates again when it next drops down.
+    pub(crate) fn command_template_action(&mut self, action: usize, command: &str) {
         let Some(form) = self.get_modal() else {
             return;
         };
-        let back: Back = Rc::new(move |tw: &mut TermWindow| {
-            if let Some(f) = form.downcast_ref::<FormModal>() {
-                f.set_picks(field, forms::template_picks(&load_command_templates()), tw);
-            }
-            tw.set_modal(Rc::clone(&form));
-        });
+        let back: Back = Rc::new(move |tw: &mut TermWindow| tw.set_modal(Rc::clone(&form)));
         match action {
             forms::SAVE_AS_TEMPLATE => {
                 let done: Done = Rc::new(move |tw, _| back(tw));
@@ -112,6 +108,16 @@ impl TermWindow {
                     forms::LIST_DELETE => {
                         if let Some(name) = name {
                             tw.confirm_delete_command_template(name, reopen);
+                        }
+                    }
+                    forms::LIST_UP | forms::LIST_DOWN => {
+                        if let Some(name) = name {
+                            let delta = if action == forms::LIST_UP { -1 } else { 1 };
+                            let mut templates = load_command_templates();
+                            if templates.move_by(&name, delta) {
+                                save_command_templates(&templates);
+                            }
+                            reopen(tw, Some(name));
                         }
                     }
                     _ => {}

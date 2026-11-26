@@ -1040,14 +1040,14 @@ impl super::TermWindow {
             new,
             &name,
             &spawn,
-            &wezterm_sessions::templates::load_command_templates(),
+            wezterm_sessions::templates::load_command_templates,
             crate::sftp::dialogs::can_pick_folders(),
         ))
         .validate(forms::validate_local_form)
         .on_extra(|field, tw| tw.browse_folder_for_form_field(field))
         .on_drop_action(|field, action, state, tw| {
             let command = state.fields[field].value.clone();
-            tw.command_template_action(field, action, &command);
+            tw.command_template_action(action, &command);
         })
         .on_submit(move |state, tw| {
             let (new_name, spawn) = forms::local_form_values(state, &old);
@@ -1135,7 +1135,10 @@ impl super::TermWindow {
     fn browse_for_form_field(&mut self, field: usize) {
         self.fill_form_field_from(field, |owner, _| async move {
             match crate::sftp::dialogs::pick_open_files(owner, false).await {
-                Ok(picked) => picked.into_iter().next(),
+                Ok(picked) => picked
+                    .into_iter()
+                    .next()
+                    .map(|path| Ok(path.display().to_string())),
                 Err(why) => {
                     log::error!("picking a key file: {why}");
                     None
@@ -1144,12 +1147,26 @@ impl super::TermWindow {
         });
     }
 
-    /// The "浏览…" button of a directory field: pick a folder for it,
-    /// starting at the one typed there.
+    /// The "浏览…" button of a session form's directory: pick a folder for
+    /// it, starting at the one typed there, where the form's domain keeps
+    /// its directories: inside the distribution for a WSL one; a remote one
+    /// gets told to type it.
     fn browse_folder_for_form_field(&mut self, field: usize) {
-        self.fill_form_field_from(field, |owner, typed| async move {
-            match crate::sftp::dialogs::pick_folder(owner, typed).await {
-                Ok(picked) => picked,
+        use crate::sessions::dirs::{DirHome, Domains};
+        let Some(modal) = self.get_modal() else {
+            return;
+        };
+        let Some(form) = modal.downcast_ref::<FormModal>() else {
+            return;
+        };
+        let home = Domains::from_config(&config::configuration()).home_of(&form.value("域"));
+        if home == DirHome::Remote {
+            form.set_field_error(field, "这个域在远程，目录请直接填写", self);
+            return;
+        }
+        self.fill_form_field_from(field, move |owner, typed| async move {
+            match crate::sftp::dialogs::pick_folder(owner, home.starts(&typed)).await {
+                Ok(picked) => picked.map(|path| home.dir_for(&path)),
                 Err(why) => {
                     log::error!("picking a folder: {why}");
                     None
@@ -1158,8 +1175,9 @@ impl super::TermWindow {
         });
     }
 
-    /// Fill field `field` of the form that is up with the path a dialog
-    /// picks; `pick` is given the dialog's owner and what the field holds.
+    /// Fill field `field` of the form that is up from a dialog; `pick` is
+    /// given the dialog's owner and what the field holds, and gives what to
+    /// put in it, or why what was picked won't do, or None for nothing.
     ///
     /// The dialog has a thread of its own, so the form may have gone, or
     /// been replaced, by the time it returns; only the form that asked gets
@@ -1167,7 +1185,7 @@ impl super::TermWindow {
     fn fill_form_field_from<F, Fut>(&mut self, field: usize, pick: F)
     where
         F: FnOnce(crate::sftp::dialogs::Owner, String) -> Fut + 'static,
-        Fut: std::future::Future<Output = Option<std::path::PathBuf>> + 'static,
+        Fut: std::future::Future<Output = Option<Result<String, String>>> + 'static,
     {
         let Some(modal) = self.get_modal() else {
             return;
@@ -1184,10 +1202,9 @@ impl super::TermWindow {
         };
         promise::spawn::spawn(async move {
             let owner = crate::sftp::dialogs::owner_of(&window);
-            let Some(path) = pick(owner, typed).await else {
+            let Some(answer) = pick(owner, typed).await else {
                 return;
             };
-            let value = path.display().to_string();
             window.notify(crate::termwindow::TermWindowNotif::Apply(Box::new(
                 move |tw| {
                     let Some(modal) = tw.get_modal() else {
@@ -1197,7 +1214,10 @@ impl super::TermWindow {
                         return;
                     }
                     if let Some(form) = modal.downcast_ref::<FormModal>() {
-                        form.set_field_value(field, &value, tw);
+                        match &answer {
+                            Ok(value) => form.set_field_value(field, value, tw),
+                            Err(why) => form.set_field_error(field, why, tw),
+                        }
                     }
                 },
             )));

@@ -4,6 +4,8 @@
 //! be tested; `FormModal` draws it with the box model and wires it to the
 //! keyboard, the IME, the clipboard and the mouse.
 
+use std::rc::Rc;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum FieldKind {
     Text,
@@ -79,6 +81,25 @@ pub struct Dropdown {
     /// Listed, dimmed, in place of the picks while there are none.
     pub empty: String,
     pub actions: Vec<DropAction>,
+    /// Where the picks are read afresh from each time the list drops down,
+    /// so that they are never stale; None keeps `picks` as they are.
+    pub source: Option<PickSource>,
+}
+
+/// Gives a dropdown's picks as they now are, e.g. by reading a file.
+#[derive(Clone)]
+pub struct PickSource(pub Rc<dyn Fn() -> Vec<(String, String)>>);
+
+impl std::fmt::Debug for PickSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PickSource")
+    }
+}
+
+impl PartialEq for PickSource {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::as_ptr(&self.0) as *const () == Rc::as_ptr(&other.0) as *const ()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -451,13 +472,21 @@ impl FormState {
         rows
     }
 
-    /// Drop down field `i`'s list, focusing the field.
+    /// Drop down field `i`'s list, focusing the field; its picks are read
+    /// afresh first, if it has somewhere to read them from.
     pub fn open_dropdown(&mut self, i: usize) {
         let usable = self
             .fields
             .get(i)
             .map_or(false, |f| f.enabled && f.dropdown.is_some());
         if usable {
+            let source = self.fields[i]
+                .dropdown
+                .as_ref()
+                .and_then(|d| d.source.clone());
+            if let Some(source) = source {
+                self.set_picks(i, (source.0)());
+            }
             if self.focus != i {
                 self.focus_field(i);
             }
@@ -563,7 +592,7 @@ impl FormState {
         dropdown.picks.get(n).map(|(_, value)| value.as_str())
     }
 
-    /// Replace field `i`'s picks, e.g. after the templates were edited.
+    /// Replace field `i`'s picks, e.g. with those read afresh.
     pub fn set_picks(&mut self, i: usize, picks: Vec<(String, String)>) {
         if let Some(dropdown) = self.fields.get_mut(i).and_then(|f| f.dropdown.as_mut()) {
             dropdown.picks = picks;
@@ -629,6 +658,14 @@ impl FormState {
             .iter()
             .find(|(f, _)| *f == i)
             .map(|(_, e)| e.as_str())
+    }
+
+    /// Say what is wrong with field `i`, from outside, e.g. when what a
+    /// dialog picked can't be used; the field gets the focus.
+    pub fn set_error(&mut self, i: usize, message: &str) {
+        self.errors.retain(|(f, _)| *f != i);
+        self.errors.push((i, message.to_string()));
+        self.focus_field(i);
     }
 }
 
@@ -999,18 +1036,6 @@ impl FormModal {
         self
     }
 
-    /// Replace field `field`'s picks from outside, e.g. after the templates
-    /// they come from were edited.
-    pub fn set_picks(
-        &self,
-        field: usize,
-        picks: Vec<(String, String)>,
-        term_window: &mut TermWindow,
-    ) {
-        self.state.borrow_mut().set_picks(field, picks);
-        self.changed(term_window);
-    }
-
     /// Carry out what choosing a dropdown row did.
     fn dropped(&self, dropped: Dropped, term_window: &mut TermWindow) {
         self.changed(term_window);
@@ -1039,6 +1064,17 @@ impl FormModal {
             .get(field)
             .map(|f| f.value.clone())
             .unwrap_or_default()
+    }
+
+    /// What the field labelled `label` holds; "" if there is none.
+    pub fn value(&self, label: &str) -> String {
+        self.state.borrow().value(label).to_string()
+    }
+
+    /// Say what is wrong with field `field`, from outside.
+    pub fn set_field_error(&self, field: usize, message: &str, term_window: &mut TermWindow) {
+        self.state.borrow_mut().set_error(field, message);
+        self.changed(term_window);
     }
 
     /// Set a field from outside, e.g. after a file picker returns.
@@ -2485,6 +2521,17 @@ mod test {
     }
 
     #[test]
+    fn an_error_set_from_outside_replaces_the_fields_own_and_focuses_it() {
+        let mut f = form();
+        f.errors = vec![(0, "坏".into()), (1, "也坏".into())];
+        f.set_error(1, "选不了");
+        assert_eq!(f.error_for(1), Some("选不了"));
+        assert_eq!(f.error_for(0), Some("坏"));
+        assert_eq!(f.errors.len(), 2);
+        assert_eq!(f.focus, 1);
+    }
+
+    #[test]
     fn editing_clears_that_fields_error() {
         let mut f = form();
         f.errors = vec![(0, "坏".into()), (1, "也坏".into())];
@@ -2504,6 +2551,7 @@ mod test {
                 DropAction::new("把当前命令存为模板…", true),
                 DropAction::new("管理模板…", false),
             ],
+            source: None,
         }
     }
 
@@ -2694,6 +2742,52 @@ mod test {
         assert!(f.open.is_some());
         assert_eq!(f.dropdown_rows(1)[0], (DropRow::Pick(0), true));
         assert_eq!(f.dropdown_rows(1).len(), 3);
+    }
+
+    /// `command_form` whose picks are read from what `picks` holds.
+    fn sourced_form(value: &str, picks: &Rc<RefCell<Vec<(String, String)>>>) -> FormState {
+        let mut f = command_form(value);
+        let from = Rc::clone(picks);
+        f.fields[1].dropdown.as_mut().unwrap().source =
+            Some(PickSource(Rc::new(move || from.borrow().clone())));
+        f
+    }
+
+    #[test]
+    fn dropping_down_reads_the_picks_afresh() {
+        let picks = Rc::new(RefCell::new(vec![("甲".to_string(), "echo a".to_string())]));
+        let mut f = sourced_form("ls", &picks);
+        // Another window adds one while the form is up.
+        picks
+            .borrow_mut()
+            .push(("丙".to_string(), "echo c".to_string()));
+        f.toggle_dropdown(1);
+        assert_eq!(
+            f.fields[1].dropdown.as_ref().unwrap().picks,
+            picks.borrow().clone()
+        );
+        assert_eq!(f.dropdown_rows(1)[1], (DropRow::Pick(1), true));
+        // And again the next time, after it has gone.
+        f.close_dropdown();
+        picks.borrow_mut().clear();
+        f.toggle_dropdown(1);
+        assert_eq!(f.dropdown_rows(1)[0], (DropRow::Empty, false));
+    }
+
+    #[test]
+    fn alt_down_lands_on_the_fresh_pick_matching_the_command() {
+        let picks = Rc::new(RefCell::new(vec![("甲".to_string(), "echo a".to_string())]));
+        let mut f = sourced_form("echo c", &picks);
+        f.focus_field(1);
+        picks
+            .borrow_mut()
+            .insert(0, ("丙".to_string(), "echo c".to_string()));
+        assert_eq!(
+            f.dropdown_key(&KeyCode::DownArrow, KeyModifiers::ALT),
+            Some(DropKey::Used)
+        );
+        assert_eq!(highlight(&f), Some(DropRow::Pick(0)));
+        assert_eq!(f.highlighted_value(), Some("echo c"));
     }
 
     #[test]
