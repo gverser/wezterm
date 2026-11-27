@@ -1738,9 +1738,21 @@ impl TermWindow {
                         // Also handled by clientpane
                         self.update_title_post_status();
                     }
-                    MuxNotification::TabResized(_) => {
+                    MuxNotification::TabResized(tab_id) => {
                         // Also handled by wezterm-client
                         self.update_title_post_status();
+                        // The layout of the tab on screen may have changed
+                        // without any pane making output, as when a mux server
+                        // moves panes for another client, or reorders a stack;
+                        // nothing else would repaint for that.
+                        let shown = Mux::get()
+                            .get_active_tab_for_window(self.mux_window_id)
+                            .map(|tab| tab.tab_id());
+                        if shown == Some(tab_id) {
+                            if let Some(window) = self.window.as_ref() {
+                                window.invalidate();
+                            }
+                        }
                     }
                     MuxNotification::TabTitleChanged { .. } => {
                         self.update_title_post_status();

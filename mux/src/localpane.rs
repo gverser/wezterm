@@ -423,6 +423,16 @@ impl Pane for LocalPane {
     }
 
     fn resize(&self, size: TerminalSize) -> Result<(), Error> {
+        // One line per pty resize, so that how often a layout change resizes
+        // each terminal can be counted from a log.
+        log::debug!(
+            "pane {} pty resize to {}x{} ({}x{} px)",
+            self.pane_id,
+            size.cols,
+            size.rows,
+            size.pixel_width,
+            size.pixel_height
+        );
         self.pty.lock().resize(PtySize {
             rows: size.rows.try_into()?,
             cols: size.cols.try_into()?,

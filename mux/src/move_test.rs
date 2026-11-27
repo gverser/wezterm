@@ -606,3 +606,62 @@ fn move_pane_to_new_tab_resizes_the_pane_once() {
         drop(f);
     }
 }
+
+/// The tabs that a `TabResized` was sent for while `f` runs.
+fn tabs_resized_during(fx: &Fixture, f: impl FnOnce()) -> Vec<TabId> {
+    let seen = Arc::new(Mutex::new(vec![]));
+    let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    {
+        let seen = Arc::clone(&seen);
+        let live = Arc::clone(&live);
+        fx.mux.subscribe(move |n| {
+            if !live.load(std::sync::atomic::Ordering::Relaxed) {
+                return false;
+            }
+            if let crate::MuxNotification::TabResized(tab_id) = n {
+                seen.lock().unwrap().push(tab_id);
+            }
+            true
+        });
+    }
+    f();
+    live.store(false, std::sync::atomic::Ordering::Relaxed);
+    let seen = seen.lock().unwrap().clone();
+    seen
+}
+
+#[test]
+fn moving_a_pane_beside_another_tells_clients_the_layout_changed() {
+    // A client that did not ask for the move learns of it only from a
+    // notification: without one it keeps showing the old layout.
+    let f = fixture();
+    let a = tab_in(&f, D1, 1, &[1, 2]);
+    let b = tab_in(&f, D1, 1, &[3]);
+    let _w = window_with(&f, &[&a, &b]);
+
+    let across = tabs_resized_during(&f, || {
+        block_on(f.mux.split_pane(
+            3,
+            right(),
+            SplitSource::MovePane(2),
+            SpawnTabDomain::CurrentPaneDomain,
+        ))
+        .unwrap();
+    });
+    assert!(across.contains(&b.tab_id()), "{:?}", across);
+
+    let within = tabs_resized_during(&f, || {
+        block_on(f.mux.split_pane(
+            3,
+            SplitRequest {
+                direction: SplitDirection::Vertical,
+                target_is_second: true,
+                ..Default::default()
+            },
+            SplitSource::MovePane(2),
+            SpawnTabDomain::CurrentPaneDomain,
+        ))
+        .unwrap();
+    });
+    assert!(within.contains(&b.tab_id()), "{:?}", within);
+}

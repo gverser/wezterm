@@ -166,6 +166,16 @@ pub trait Domain: Downcast + Send + Sync {
                 if result.is_err() && was_zoomed && tab.get_zoomed_pane().is_none() {
                     tab.set_zoomed(true);
                 }
+                if result.is_ok() {
+                    // Neither split_and_insert nor remove_pane says so, and a
+                    // moved pane makes no new output to give it away: without
+                    // this, clients other than the one that asked (a GUI,
+                    // when the cli moves panes) keep the old layout.
+                    mux.notify(crate::MuxNotification::TabResized(tab.tab_id()));
+                    if src_tab.tab_id() != tab.tab_id() && !src_tab.is_dead() {
+                        mux.notify(crate::MuxNotification::TabResized(src_tab.tab_id()));
+                    }
+                }
                 result
             }
         }
