@@ -6,11 +6,27 @@ use wezterm_client::client::Client;
 
 /// Exactly one of --window-id, --new-window, --split-of and --stack-of says
 /// where the tab goes.
+//
+// The options that go with only one of them conflict with the other three
+// rather than `requires` theirs: clap skips a `requires` whose target
+// conflicts with an argument that is present, and the members of "dest" all
+// conflict with each other, so `--stack-of 7 --left` got through. (A plain
+// comment: a second doc paragraph would become the command's long help.)
 #[derive(Debug, Parser, Clone)]
 #[command(group(
     ArgGroup::new("dest")
         .required(true)
         .args(["window_id", "new_window", "split_of", "stack_of"])
+))]
+#[command(group(
+    ArgGroup::new("side")
+        .args(["left", "right", "top", "bottom"])
+        .conflicts_with_all(["window_id", "new_window", "stack_of"])
+))]
+#[command(group(
+    ArgGroup::new("size")
+        .args(["cells", "percent"])
+        .conflicts_with_all(["window_id", "new_window", "stack_of"])
 ))]
 pub struct MoveTab {
     /// The tab to move. The default is the tab of the current pane, based
@@ -44,31 +60,31 @@ pub struct MoveTab {
     index: Option<usize>,
 
     /// With --new-window: the workspace of the new window.
-    #[arg(long, requires = "new_window")]
+    #[arg(long, conflicts_with_all = ["window_id", "split_of", "stack_of"])]
     workspace: Option<String>,
 
     /// With --split-of: put the panes on its left.
-    #[arg(long, requires = "split_of", conflicts_with_all = ["right", "top", "bottom"])]
+    #[arg(long)]
     left: bool,
 
     /// With --split-of: put the panes on its right.
-    #[arg(long, requires = "split_of", conflicts_with_all = ["left", "top", "bottom"])]
+    #[arg(long)]
     right: bool,
 
     /// With --split-of: put the panes above it.
-    #[arg(long, requires = "split_of", conflicts_with_all = ["left", "right", "bottom"])]
+    #[arg(long)]
     top: bool,
 
     /// With --split-of: put the panes below it.
-    #[arg(long, requires = "split_of", conflicts_with_all = ["left", "right", "top"])]
+    #[arg(long)]
     bottom: bool,
 
     /// With --split-of: the number of cells the panes take.
-    #[arg(long, requires = "split_of")]
+    #[arg(long)]
     cells: Option<usize>,
 
     /// With --split-of: the share of the space the panes take, in percent.
-    #[arg(long, requires = "split_of", conflicts_with = "cells")]
+    #[arg(long)]
     percent: Option<u8>,
 }
 
@@ -211,5 +227,11 @@ mod test {
         assert!(parse(&["--stack-of", "7", "--left"]).is_err());
         assert!(parse(&["--window-id", "2", "--workspace", "w"]).is_err());
         assert!(parse(&["--split-of", "7", "--left", "--right"]).is_err());
+        assert!(parse(&["--window-id", "2", "--left"]).is_err());
+        assert!(parse(&["--new-window", "--cells", "5"]).is_err());
+        assert!(parse(&["--stack-of", "7", "--percent", "30"]).is_err());
+        assert!(parse(&["--stack-of", "7", "--workspace", "w"]).is_err());
+        assert!(parse(&["--split-of", "7", "--cells", "5", "--percent", "30"]).is_err());
+        assert!(parse(&["--new-window", "--index", "1"]).is_err());
     }
 }
