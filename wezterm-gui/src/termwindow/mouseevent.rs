@@ -65,6 +65,7 @@ impl super::TermWindow {
             | UIItemType::FilesBackground
             | UIItemType::PaneTab { .. }
             | UIItemType::PaneTabClose { .. }
+            | UIItemType::PaneTabSpread { .. }
             | UIItemType::PaneTabBar { .. }
             | UIItemType::ModalItem(_) => {}
         }
@@ -97,6 +98,7 @@ impl super::TermWindow {
             | UIItemType::FilesBackground
             | UIItemType::PaneTab { .. }
             | UIItemType::PaneTabClose { .. }
+            | UIItemType::PaneTabSpread { .. }
             | UIItemType::PaneTabBar { .. }
             | UIItemType::ModalItem(_) => {}
         }
@@ -314,6 +316,7 @@ impl super::TermWindow {
                 Some(
                     UIItemType::PaneTab { .. }
                         | UIItemType::PaneTabClose { .. }
+                        | UIItemType::PaneTabSpread { .. }
                         | UIItemType::PaneTabBar { .. }
                 )
             );
@@ -573,6 +576,7 @@ impl super::TermWindow {
             }
             UIItemType::PaneTab { .. }
             | UIItemType::PaneTabClose { .. }
+            | UIItemType::PaneTabSpread { .. }
             | UIItemType::PaneTabBar { .. } => {
                 self.mouse_event_pane_strip(item, event, context);
             }
@@ -682,6 +686,11 @@ impl super::TermWindow {
                         &SpawnCommand::default(),
                         SpawnWhere::PaneStack(pane.pane_id()),
                     );
+                }
+            }
+            StripClickAction::SpreadLeaf(leaf) => {
+                if let Some(pane) = tab.visible_pane_of_leaf(leaf) {
+                    self.spawn_spread_stack(pane.pane_id());
                 }
             }
             StripClickAction::Nothing => {}
@@ -1391,6 +1400,8 @@ enum StripClickAction {
     ActivateLeaf(usize),
     /// Spawn a new member into the leaf with this index.
     SpawnInLeaf(usize),
+    /// Spread the stack of the leaf with this index out side by side.
+    SpreadLeaf(usize),
     Nothing,
 }
 
@@ -1405,7 +1416,9 @@ impl StripClickAction {
     fn swallows_followers(self) -> bool {
         matches!(
             self,
-            StripClickAction::Close(_) | StripClickAction::SpawnInLeaf(_)
+            StripClickAction::Close(_)
+                | StripClickAction::SpawnInLeaf(_)
+                | StripClickAction::SpreadLeaf(_)
         )
     }
 }
@@ -1415,6 +1428,7 @@ fn strip_item_tab_id(item: &UIItemType) -> Option<mux::tab::TabId> {
     match item {
         UIItemType::PaneTab { tab_id, .. }
         | UIItemType::PaneTabClose { tab_id, .. }
+        | UIItemType::PaneTabSpread { tab_id, .. }
         | UIItemType::PaneTabBar { tab_id, .. } => Some(*tab_id),
         _ => None,
     }
@@ -1471,6 +1485,11 @@ fn strip_click_action(
         (UIItemType::PaneTab { pane_id, .. }, MousePress::Middle)
         | (UIItemType::PaneTabClose { pane_id, .. }, MousePress::Left | MousePress::Middle) => {
             StripClickAction::Close(*pane_id)
+        }
+        // Spreading re-lays every tab of the strip out, so like a close it
+        // swallows the presses that follow it.
+        (UIItemType::PaneTabSpread { leaf, .. }, MousePress::Left) => {
+            StripClickAction::SpreadLeaf(*leaf)
         }
         (UIItemType::PaneTabBar { leaf, .. }, MousePress::Left) => match prev {
             // The first click of the pair has already focused the leaf. Only
@@ -1561,6 +1580,24 @@ mod test {
             actions.push(action);
         }
         actions
+    }
+
+    #[test]
+    fn a_spread_press_swallows_the_rest_of_its_click() {
+        use MousePress::{Left, Middle};
+        use StripClickAction::*;
+        let spread = UIItemType::PaneTabSpread { tab_id: 1, leaf: 2 };
+        let t = tab_item(7);
+        // The spread re-lays the strip out: a tab, or its ×, slides under
+        // the pointer for the second and third press of the click.
+        assert_eq!(
+            quick_run(&[(&spread, Left), (&t, Left), (&close_item(7), Left)]),
+            vec![SpreadLeaf(2), Nothing, Nothing]
+        );
+        assert!(release_is_swallowed(SpreadLeaf(2)));
+        // Only a left press spreads.
+        assert_eq!(quick_run(&[(&spread, Middle)]), vec![Nothing]);
+        assert_eq!(strip_item_tab_id(&spread), Some(1));
     }
 
     #[test]

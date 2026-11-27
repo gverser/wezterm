@@ -16,13 +16,8 @@ use mux::{Mux, MuxNotification};
 use portable_pty::CommandBuilder;
 use promise::spawn::spawn_into_new_thread;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use wezterm_term::TerminalSize;
-
-/// Set once the header_rows mismatch warning has been logged, so a long
-/// session doesn't repeat it on every pane list refresh.
-static HEADER_ROWS_MISMATCH_WARNED: AtomicBool = AtomicBool::new(false);
 
 pub struct ClientInner {
     pub client: Client,
@@ -33,9 +28,97 @@ pub struct ClientInner {
     remote_to_local_tab: Mutex<HashMap<TabId, TabId>>,
     remote_to_local_pane: Mutex<HashMap<PaneId, PaneId>>,
     pub focused_remote_pane_id: Mutex<Option<PaneId>>,
+    resync: Mutex<ResyncState>,
+}
+
+/// Bookkeeping for `ClientInner::request_resync`.
+#[derive(Default)]
+struct ResyncState {
+    /// Bumped by every request; a request is covered by a pane list fetched
+    /// after it was made.
+    requested: u64,
+    /// The highest request covered by a pane list that has been processed.
+    done: u64,
+    /// A fetch is scheduled or under way; new requests wait for it to pick
+    /// them up instead of starting another.
+    active: bool,
+    /// Who to tell, and of which request, once it is covered.
+    waiters: Vec<(u64, ResyncWaiter)>,
+}
+
+type ResyncWaiter = futures::channel::oneshot::Sender<Result<(), String>>;
+
+impl ResyncState {
+    /// Records a request; true if the caller must start the fetch loop.
+    fn request(&mut self, waiter: ResyncWaiter) -> bool {
+        self.requested += 1;
+        self.waiters.push((self.requested, waiter));
+        !std::mem::replace(&mut self.active, true)
+    }
+
+    /// The request the next fetch covers, or None, ending the loop, if
+    /// every request is covered.
+    fn next_target(&mut self) -> Option<u64> {
+        if self.done >= self.requested {
+            self.active = false;
+            None
+        } else {
+            Some(self.requested)
+        }
+    }
+
+    /// Marks a fetch covering `target` as applied and returns the waiters
+    /// it covers.
+    fn finish(&mut self, target: u64) -> Vec<ResyncWaiter> {
+        self.done = target;
+        let (covered, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiters)
+            .into_iter()
+            .partition(|(request, _)| *request <= target);
+        self.waiters = waiting;
+        covered.into_iter().map(|(_, waiter)| waiter).collect()
+    }
 }
 
 impl ClientInner {
+    /// Asks for the server's pane list to be fetched and applied, and
+    /// returns a receiver for the outcome.
+    ///
+    /// Requests are coalesced. The fetch starts on a later turn of the main
+    /// thread, so every request made before then shares it; requests made
+    /// while it is under way share the next one. The server sends the
+    /// notification for a change it made (TabResized, TabAddedToWindow)
+    /// before its answer to the request that caused it, so the resync that
+    /// notification asks for and the one the requester asks for on getting
+    /// the answer are one fetch rather than two.
+    fn request_resync(self: &Arc<Self>) -> futures::channel::oneshot::Receiver<Result<(), String>> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        if self.resync.lock().unwrap().request(tx) {
+            let inner = Arc::clone(self);
+            promise::spawn::spawn_into_main_thread(async move { inner.run_resyncs().await })
+                .detach();
+        }
+        rx
+    }
+
+    async fn run_resyncs(self: Arc<Self>) {
+        loop {
+            let target = match self.resync.lock().unwrap().next_target() {
+                Some(target) => target,
+                None => return,
+            };
+            log::trace!("resync: fetching the pane list for request {}", target);
+            let result = match self.client.list_panes().await {
+                Ok(panes) => ClientDomain::process_pane_list(Arc::clone(&self), panes, None)
+                    .map_err(|err| format!("{:#}", err)),
+                Err(err) => Err(format!("{:#}", err)),
+            };
+            let covered = self.resync.lock().unwrap().finish(target);
+            for waiter in covered {
+                waiter.send(result.clone()).ok();
+            }
+        }
+    }
+
     fn remote_to_local_window(&self, remote_window_id: WindowId) -> Option<WindowId> {
         let map = self.remote_to_local_window.lock().unwrap();
         map.get(&remote_window_id).cloned()
@@ -253,6 +336,7 @@ impl ClientInner {
             remote_to_local_tab: Mutex::new(HashMap::new()),
             remote_to_local_pane: Mutex::new(HashMap::new()),
             focused_remote_pane_id: Mutex::new(None),
+            resync: Mutex::new(ResyncState::default()),
         }
     }
 }
@@ -522,10 +606,15 @@ impl ClientDomain {
         Ok(())
     }
 
+    /// Fetches the server's pane list and applies it. Concurrent calls
+    /// share fetches; see `ClientInner::request_resync`.
     pub async fn resync(&self) -> anyhow::Result<()> {
         if let Some(inner) = self.inner() {
-            let panes = inner.client.list_panes().await?;
-            Self::process_pane_list(inner, panes, None)?;
+            inner
+                .request_resync()
+                .await
+                .map_err(|_| anyhow!("resync was abandoned"))?
+                .map_err(|err| anyhow!("{}", err))?;
         }
         Ok(())
     }
@@ -700,14 +789,14 @@ impl ClientDomain {
                     }
                 });
 
-                // The remote tab always keeps the server's header_rows; a
-                // mismatch with local config only deserves a one-time hint.
-                if tab.header_rows() != configured_header_rows()
-                    && !HEADER_ROWS_MISMATCH_WARNED.swap(true, Ordering::Relaxed)
-                {
-                    log::warn!(
-                        "remote tab uses the server's header_rows {} rather than \
-                         the locally configured {}",
+                // The remote tab always keeps the server's header_rows. They
+                // follow the server's enable_pane_tab_bar, and a tab keeps its
+                // strip while it stacks panes, so a difference from the local
+                // setting is expected rather than a fault.
+                if tab.header_rows() != configured_header_rows() {
+                    log::debug!(
+                        "remote tab {} has {} header rows, the local setting {}",
+                        remote_tab_id,
                         tab.header_rows(),
                         configured_header_rows()
                     );
@@ -999,6 +1088,11 @@ impl ClientDomain {
 
 #[async_trait(?Send)]
 impl Domain for ClientDomain {
+    /// The server lays these tabs out; their header rows come from it.
+    fn header_rows_follow_config(&self) -> bool {
+        false
+    }
+
     fn domain_id(&self) -> DomainId {
         self.local_domain_id
     }
@@ -1357,6 +1451,43 @@ impl Domain for ClientDomain {
         self.resync().await
     }
 
+    async fn move_panes_to_new_tabs(&self, tab_id: TabId) -> anyhow::Result<bool> {
+        let inner = self
+            .inner()
+            .ok_or_else(|| anyhow!("domain is not attached"))?;
+        let remote_tab_id = self
+            .local_to_remote_tab_id(tab_id)
+            .ok_or_else(|| anyhow!("tab {} has no tab on the server", tab_id))?;
+
+        inner
+            .client
+            .move_panes_to_new_tabs(codec::MovePanesToNewTabs {
+                tab_id: remote_tab_id,
+            })
+            .await?;
+
+        self.resync().await?;
+        Ok(true)
+    }
+
+    /// The server answers whether or not there was anything to spread, so
+    /// this reports `true` once it has answered.
+    async fn spread_stack(&self, _tab_id: TabId, pane_id: PaneId) -> anyhow::Result<bool> {
+        let inner = self
+            .inner()
+            .ok_or_else(|| anyhow!("domain is not attached"))?;
+
+        inner
+            .client
+            .spread_stack(codec::SpreadStack {
+                pane_id: self.remote_pane_id_of(pane_id)?,
+            })
+            .await?;
+
+        self.resync().await?;
+        Ok(true)
+    }
+
     async fn attach(&self, window_id: Option<WindowId>) -> anyhow::Result<()> {
         if self.state() == DomainState::Attached {
             // Already attached
@@ -1500,5 +1631,51 @@ mod test {
         assert_eq!(focus_cache_after_resync(Some(1), &[1]), Some(1));
         assert_eq!(focus_cache_after_resync(Some(1), &[4, 1]), Some(1));
         assert_eq!(focus_cache_after_resync(None, &[1]), None);
+    }
+
+    #[test]
+    fn resync_requests_during_a_fetch_share_one_more_fetch() {
+        let mut state = ResyncState::default();
+        let mut fetches = 0;
+        let waiter = || futures::channel::oneshot::channel::<Result<(), String>>();
+
+        // The first request starts the loop; a second one made before the
+        // loop's first turn shares its fetch.
+        let (a, mut a_rx) = waiter();
+        let (b, mut b_rx) = waiter();
+        assert!(state.request(a));
+        assert!(!state.request(b));
+        let target = state.next_target().unwrap();
+        fetches += 1;
+
+        // Three more arrive while that fetch is under way.
+        let mut late = vec![];
+        for _ in 0..3 {
+            let (tx, rx) = waiter();
+            assert!(!state.request(tx));
+            late.push(rx);
+        }
+        for tx in state.finish(target) {
+            tx.send(Ok(())).unwrap();
+        }
+        assert_eq!(a_rx.try_recv().unwrap(), Some(Ok(())));
+        assert_eq!(b_rx.try_recv().unwrap(), Some(Ok(())));
+        assert!(late.iter_mut().all(|rx| rx.try_recv().unwrap().is_none()));
+
+        // They share a single further fetch, after which the loop ends.
+        let target = state.next_target().unwrap();
+        fetches += 1;
+        for tx in state.finish(target) {
+            tx.send(Ok(())).unwrap();
+        }
+        assert!(late
+            .iter_mut()
+            .all(|rx| rx.try_recv().unwrap() == Some(Ok(()))));
+        assert_eq!(state.next_target(), None);
+        assert_eq!(fetches, 2);
+
+        // The next request starts the loop again.
+        let (c, _c_rx) = waiter();
+        assert!(state.request(c));
     }
 }

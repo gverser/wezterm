@@ -1416,6 +1416,8 @@ impl Client {
     rpc!(set_window_workspace, SetWindowWorkspace, UnitResponse);
     rpc!(set_window_tab_order, SetWindowTabOrder, UnitResponse);
     rpc!(move_tab, MoveTab, MoveTabResponse);
+    rpc!(spread_stack, SpreadStack, UnitResponse);
+    rpc!(move_panes_to_new_tabs, MovePanesToNewTabs, UnitResponse);
     rpc!(set_focused_pane_id, SetFocusedPane, UnitResponse);
     rpc!(get_image_cell, GetImageCell, GetImageCellResponse);
     rpc!(set_configured_palette_for_pane, SetPalette, UnitResponse);

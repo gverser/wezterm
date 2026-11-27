@@ -578,6 +578,11 @@ pub fn try_new() -> Result<Rc<GuiFrontEnd>, Error> {
         move || {
             promise::spawn::spawn_into_main_thread(async {
                 crate::commands::CommandDef::recreate_menubar(&config::configuration());
+                // The local tabs follow enable_pane_tab_bar; those of a mux
+                // server follow its own configuration.
+                if let Some(mux) = mux::Mux::try_get() {
+                    mux.set_header_rows_of_tabs(mux::tab::configured_header_rows());
+                }
             })
             .detach();
             true

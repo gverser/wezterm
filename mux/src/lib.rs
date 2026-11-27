@@ -1473,6 +1473,18 @@ impl Mux {
             .await
     }
 
+    /// Lays the members of the stack holding `pane_id` out side by side in
+    /// equal widths; see `Tab::spread_stack`. Returns whether it did.
+    pub async fn spread_stack(&self, pane_id: PaneId) -> anyhow::Result<bool> {
+        let (domain_id, _, tab_id) = self
+            .resolve_pane_id(pane_id)
+            .ok_or_else(|| anyhow!("pane_id {} invalid", pane_id))?;
+        let domain = self
+            .get_domain(domain_id)
+            .ok_or_else(|| anyhow!("domain {} of pane {} not found", domain_id, pane_id))?;
+        domain.spread_stack(tab_id, pane_id).await
+    }
+
     /// Moves `pane_id` out of tab `tab_id` into the stack holding
     /// `target_pane_id` in another tab, which becomes the active tab of its
     /// window. The pane joins its new tab before it leaves the old one, so
@@ -1758,11 +1770,14 @@ impl Mux {
             .remove_pane(pane_id)
             .ok_or_else(|| anyhow::anyhow!("pane {} wasn't in its containing tab!?", pane_id))?;
 
-        // Resize before assign_pane so the tab never sees a pane at the
-        // wrong size, and size it as a member so it doesn't cover the strip row.
+        // Size it as a member, so it doesn't cover the strip row. With
+        // header rows assign_pane does that itself; resizing first as well
+        // would resize the pane twice to the same size.
         let header_rows = src_tab.header_rows();
         let tab = Arc::new(Tab::with_header_rows(&size, header_rows));
-        pane.resize(member_size(&size, header_rows))?;
+        if header_rows == 0 {
+            pane.resize(member_size(&size, header_rows))?;
+        }
         tab.assign_pane(&pane);
         self.add_tab_and_active_pane(&tab)?;
         self.add_tab_to_window_at(&tab, window_id, index)?;
@@ -1772,6 +1787,103 @@ impl Mux {
         }
 
         Ok((tab, window_id))
+    }
+
+    /// Makes every pane of tab `tab_id`, hidden stack members included, a
+    /// tab of its own in the same window, in `Tab::iter_all_panes` order
+    /// where the tab was. The tab itself keeps its active pane, so the
+    /// window's active tab stays the one it was. Each pane is resized once,
+    /// to the tab's size. A tab with a single pane is left alone.
+    pub async fn move_panes_to_new_tabs(&self, tab_id: TabId) -> anyhow::Result<()> {
+        let tab = self
+            .get_tab(tab_id)
+            .ok_or_else(|| anyhow!("tab {} not found", tab_id))?;
+        let keep = tab
+            .get_active_pane()
+            .ok_or_else(|| anyhow!("tab {} has no active pane", tab_id))?;
+        let domain = self.get_domain(keep.domain_id()).ok_or_else(|| {
+            anyhow!(
+                "domain {} of pane {} not found",
+                keep.domain_id(),
+                keep.pane_id()
+            )
+        })?;
+        if domain.move_panes_to_new_tabs(tab_id).await? {
+            return Ok(());
+        }
+
+        let window_id = self
+            .window_containing_tab(tab_id)
+            .ok_or_else(|| anyhow!("tab {} is in no window", tab_id))?;
+        let (tab_idx, active_tab_id) = {
+            let window = self
+                .get_window(window_id)
+                .ok_or_else(|| anyhow!("window {} not found", window_id))?;
+            let tab_idx = window
+                .idx_by_id(tab_id)
+                .ok_or_else(|| anyhow!("tab {} is not in window {}", tab_id, window_id))?;
+            (tab_idx, window.get_active().map(|tab| tab.tab_id()))
+        };
+
+        let all = tab.break_up(keep.pane_id())?;
+        let size = tab.get_size();
+        let header_rows = tab.header_rows();
+        let member = member_size(&size, header_rows);
+        for (i, pane) in all.iter().enumerate() {
+            if pane.pane_id() == keep.pane_id() {
+                continue;
+            }
+            // With header rows assign_pane sizes the pane as a member itself.
+            // The pane has already left the tab, so a refusal can only keep
+            // its old size, as in move_pane_to_stack.
+            if header_rows == 0 {
+                if let Err(err) = pane.resize(member) {
+                    log::error!(
+                        "move_panes_to_new_tabs: resizing pane {}: {:#}",
+                        pane.pane_id(),
+                        err
+                    );
+                }
+            }
+            let new_tab = Arc::new(Tab::with_header_rows(&size, header_rows));
+            new_tab.assign_pane(pane);
+            self.add_tab_and_active_pane(&new_tab)?;
+            // Pane i goes to tab_idx + i: those before the kept pane push
+            // the tab right, those after it follow it.
+            self.add_tab_to_window_at(&new_tab, window_id, Some(tab_idx + i))?;
+        }
+
+        // Inserting tabs before the active one shifted its index.
+        if let Some(active_tab_id) = active_tab_id {
+            if let Some(mut window) = self.get_window_mut(window_id) {
+                if let Some(idx) = window.idx_by_id(active_tab_id) {
+                    window.set_active_without_saving(idx);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives every tab of a domain that lays its tabs out here (see
+    /// `Domain::header_rows_follow_config`) `rows` header rows, as far as
+    /// `Tab::set_header_rows` allows; for when `enable_pane_tab_bar`
+    /// changes. Returns how many tabs changed.
+    pub fn set_header_rows_of_tabs(&self, rows: usize) -> usize {
+        let tabs: Vec<Arc<Tab>> = self.tabs.read().values().cloned().collect();
+        let mut changed = 0;
+        for tab in tabs {
+            let follows = tab
+                .get_active_pane()
+                .and_then(|pane| self.get_domain(pane.domain_id()))
+                .map_or(false, |domain| domain.header_rows_follow_config());
+            if follows && tab.set_header_rows(rows) {
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            log::info!("{} tab(s) now have {} header row(s)", changed, rows);
+        }
+        changed
     }
 
     pub async fn spawn_tab_or_window(

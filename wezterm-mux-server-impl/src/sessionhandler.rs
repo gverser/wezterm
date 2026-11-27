@@ -790,6 +790,42 @@ impl SessionHandler {
                 .detach();
             }
 
+            Pdu::SpreadStack(request) => {
+                let client_id = self.client_id.clone();
+                spawn_into_main_thread(async move {
+                    promise::spawn::spawn(async move {
+                        let mux = Mux::get();
+                        // Attribute the change to the requesting client, as
+                        // move_pane does.
+                        let _identity = mux.with_identity(client_id);
+                        send_response(
+                            mux.spread_stack(request.pane_id)
+                                .await
+                                .map(|_| Pdu::UnitResponse(UnitResponse {})),
+                        )
+                    })
+                    .detach();
+                })
+                .detach();
+            }
+
+            Pdu::MovePanesToNewTabs(request) => {
+                let client_id = self.client_id.clone();
+                spawn_into_main_thread(async move {
+                    promise::spawn::spawn(async move {
+                        let mux = Mux::get();
+                        let _identity = mux.with_identity(client_id);
+                        send_response(
+                            mux.move_panes_to_new_tabs(request.tab_id)
+                                .await
+                                .map(|()| Pdu::UnitResponse(UnitResponse {})),
+                        )
+                    })
+                    .detach();
+                })
+                .detach();
+            }
+
             Pdu::GetPaneRenderableDimensions(GetPaneRenderableDimensions { pane_id }) => {
                 spawn_into_main_thread(async move {
                     catch(

@@ -23,7 +23,13 @@ impl LocalListener {
                 Ok(stream) => {
                     spawn_into_main_thread(async move {
                         crate::dispatch::process(stream).await.map_err(|e| {
-                            log::error!("{:#}", e);
+                            // A client going away is how every cli command
+                            // ends; only other failures are worth an error.
+                            if crate::dispatch::is_disconnect(&e) {
+                                log::debug!("client disconnected: {:#}", e);
+                            } else {
+                                log::error!("{:#}", e);
+                            }
                             e
                         })
                     })

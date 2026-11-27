@@ -37,6 +37,35 @@ impl Recency {
     fn score(&self, idx: usize) -> usize {
         self.by_idx.get(&idx).copied().unwrap_or(0)
     }
+
+    /// Moves every recorded leaf index `idx` to `f(idx)`, for when leaves
+    /// are renumbered. Where two land on one index, the later visit wins.
+    fn renumber(&mut self, f: impl Fn(usize) -> usize) {
+        let mut by_idx = HashMap::with_capacity(self.by_idx.len());
+        for (idx, count) in self.by_idx.drain() {
+            let entry = by_idx.entry(f(idx)).or_insert(count);
+            *entry = (*entry).max(count);
+        }
+        self.by_idx = by_idx;
+    }
+}
+
+/// The fewest columns `Tab::spread_stack` leaves any pane.
+pub const SPREAD_MIN_COLS: usize = 10;
+
+/// The widths of `n` side by side leaves that fill `cols` columns, one
+/// column of divider between each two: equal, with the columns left over
+/// going one each to the leftmost. `None` if any would get fewer than `min`.
+fn spread_widths(cols: usize, n: usize, min: usize) -> Option<Vec<usize>> {
+    if n == 0 {
+        return None;
+    }
+    let avail = cols.checked_sub(n - 1)?;
+    let base = avail / n;
+    if base < min.max(1) {
+        return None;
+    }
+    Some((0..n).map(|i| base + usize::from(i < avail % n)).collect())
 }
 
 struct TabInner {
@@ -1258,6 +1287,44 @@ impl Tab {
             .lock()
             .add_panes_to_stack(target_pane_id, index, panes, show)
     }
+
+    /// Lays the members of the stack holding `pane_id` out side by side,
+    /// left to right in strip order, in leaves of equal width that fill the
+    /// stack's slot (`spread_widths`); each becomes a stack of its own. The
+    /// focus stays on the pane that had it. A zoomed tab is unzoomed.
+    ///
+    /// Every pane is resized exactly once and the tab is notified once, so
+    /// that a client sees one change and no intermediate layout. A refused
+    /// resize leaves the tab as it was.
+    ///
+    /// Returns `Ok(false)`, changing nothing, if the stack has one member
+    /// or a member would get fewer than `SPREAD_MIN_COLS` columns. Fails if
+    /// the tab has no header rows (no stacks) or does not hold `pane_id`.
+    pub fn spread_stack(&self, pane_id: PaneId) -> anyhow::Result<bool> {
+        self.inner.lock().spread_stack(pane_id)
+    }
+
+    /// Takes every pane but `keep` out of the tab, which is left holding
+    /// `keep` alone across its whole size, and returns all of the tab's
+    /// panes, `keep` included, in `iter_all_panes` order, for
+    /// `Mux::move_panes_to_new_tabs` to give the others tabs of their own.
+    /// Only `keep` is resized, once; a refusal leaves the tab as it was. A
+    /// zoomed tab is unzoomed. With a single pane nothing changes.
+    pub fn break_up(&self, keep: PaneId) -> anyhow::Result<Vec<Arc<dyn Pane>>> {
+        self.inner.lock().break_up(keep)
+    }
+
+    /// Reserves `rows` (at most `MAX_HEADER_ROWS`) at the top of every
+    /// leaf for its strip, for when `enable_pane_tab_bar` changes while the
+    /// tab exists. Every pane is resized once, by the rows that come or go,
+    /// and the tab is notified once. Returns whether anything changed.
+    ///
+    /// Nothing changes if the tab already has `rows`, if taking the strip
+    /// away would leave hidden stack members out of reach, or if a leaf has
+    /// no room for a member below the new rows.
+    pub fn set_header_rows(&self, rows: usize) -> bool {
+        self.inner.lock().set_header_rows(rows)
+    }
 }
 
 impl TabInner {
@@ -1848,43 +1915,50 @@ impl TabInner {
             self.size = size;
             self.resize_zoomed_leaf(&zoomed, size);
         } else {
-            let dims = cell_dimensions(&size);
-            let header_rows = self.header_rows;
-            let (min_x, min_y) = compute_min_size(self.pane.as_ref().unwrap(), header_rows);
-            let current_size = self.size;
-
-            // Constrain the new size to the minimum possible dimensions
-            let cols = size.cols.max(min_x);
-            let rows = size.rows.max(min_y);
-            let size = TerminalSize {
-                rows,
-                cols,
-                pixel_width: cols * dims.pixel_width,
-                pixel_height: rows * dims.pixel_height,
-                dpi: dims.dpi,
-            };
-
-            // Update the split nodes with adjusted sizes
-            adjust_x_size(
-                self.pane.as_mut().unwrap(),
-                cols as isize - current_size.cols as isize,
-                &dims,
-                header_rows,
-            );
-            adjust_y_size(
-                self.pane.as_mut().unwrap(),
-                rows as isize - current_size.rows as isize,
-                &dims,
-                header_rows,
-            );
-
-            self.size = size;
+            let size = self.fit_splits_to(size);
 
             // And then resize the individual panes to match
-            apply_sizes_from_splits(self.pane.as_mut().unwrap(), &size, header_rows);
+            apply_sizes_from_splits(self.pane.as_mut().unwrap(), &size, self.header_rows);
         }
 
         Mux::try_get().map(|mux| mux.notify(MuxNotification::TabResized(self.id)));
+    }
+
+    /// Fits the split layout to `size`, raised to the layout's minimum, and
+    /// makes that the tab's size, which it returns. No pane is resized.
+    fn fit_splits_to(&mut self, size: TerminalSize) -> TerminalSize {
+        let dims = cell_dimensions(&size);
+        let header_rows = self.header_rows;
+        let (min_x, min_y) = compute_min_size(self.pane.as_ref().unwrap(), header_rows);
+        let current_size = self.size;
+
+        // Constrain the new size to the minimum possible dimensions
+        let cols = size.cols.max(min_x);
+        let rows = size.rows.max(min_y);
+        let size = TerminalSize {
+            rows,
+            cols,
+            pixel_width: cols * dims.pixel_width,
+            pixel_height: rows * dims.pixel_height,
+            dpi: dims.dpi,
+        };
+
+        // Update the split nodes with adjusted sizes
+        adjust_x_size(
+            self.pane.as_mut().unwrap(),
+            cols as isize - current_size.cols as isize,
+            &dims,
+            header_rows,
+        );
+        adjust_y_size(
+            self.pane.as_mut().unwrap(),
+            rows as isize - current_size.rows as isize,
+            &dims,
+            header_rows,
+        );
+
+        self.size = size;
+        size
     }
 
     fn apply_pane_size(&mut self, pane_size: TerminalSize, cursor: &mut Cursor) {
@@ -3099,6 +3173,255 @@ impl TabInner {
 
         Mux::try_get().map(|mux| mux.notify(MuxNotification::TabResized(self.id)));
         Ok(())
+    }
+
+    /// The slot of every leaf of the split layout, in leaf order.
+    fn leaf_slots(&mut self) -> Vec<TerminalSize> {
+        let root_size = self.size;
+        let mut slots = vec![];
+        let mut cursor = match self.pane.take() {
+            Some(tree) => tree.cursor(),
+            None => return slots,
+        };
+        loop {
+            if cursor.is_leaf() {
+                let (_, _, slot) = slot_geometry(&cursor, root_size);
+                slots.push(slot);
+            }
+            match cursor.preorder_next() {
+                Ok(c) => cursor = c,
+                Err(c) => {
+                    self.pane.replace(c.tree());
+                    break;
+                }
+            }
+        }
+        slots
+    }
+
+    fn set_header_rows(&mut self, rows: usize) -> bool {
+        let rows = rows.min(MAX_HEADER_ROWS);
+        if rows == self.header_rows {
+            return false;
+        }
+        match self.pane.as_ref() {
+            None => return false,
+            // Without a strip, the hidden members of a stack could no longer
+            // be reached.
+            Some(root) if rows == 0 && leaves(root).iter().any(|stack| stack.len() > 1) => {
+                return false
+            }
+            Some(_) => {}
+        }
+        let zoomed_leaf = self
+            .zoomed
+            .as_ref()
+            .and_then(|zoomed| self.leaf_index_of(zoomed.pane_id()));
+        // The zoomed leaf's slot is the whole tab, whatever the splits say.
+        let slots: Vec<TerminalSize> = self
+            .leaf_slots()
+            .into_iter()
+            .enumerate()
+            .map(|(leaf, slot)| {
+                if Some(leaf) == zoomed_leaf {
+                    self.size
+                } else {
+                    slot
+                }
+            })
+            .collect();
+        if slots.iter().any(|slot| slot.rows < min_leaf_rows(rows)) {
+            return false;
+        }
+
+        self.header_rows = rows;
+        for (leaf, slot) in slots.iter().enumerate() {
+            self.with_leaf_at(leaf, |stack| {
+                stack.resize_all(member_size(slot, rows)).ok();
+            });
+        }
+        Mux::try_get().map(|mux| mux.notify(MuxNotification::TabResized(self.id)));
+        true
+    }
+
+    fn break_up(&mut self, keep: PaneId) -> anyhow::Result<Vec<Arc<dyn Pane>>> {
+        let all = self.iter_all_panes();
+        let kept = all
+            .iter()
+            .find(|pane| pane.pane_id() == keep)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("pane {} is not in tab {}", keep, self.id))?;
+        if all.len() < 2 {
+            return Ok(all);
+        }
+
+        // While zoomed, self.size is already the size of the whole tab.
+        // Resize first, so that a refusal leaves the tab as it was.
+        kept.resize(member_size(&self.size, self.header_rows))?;
+
+        if let Some(zoomed) = self.zoomed.take() {
+            // As toggle_zoom does on unzooming; the splits it would restore
+            // are about to go.
+            zoomed.set_zoomed(false);
+        }
+        let prior = self.get_active_pane();
+        self.pane
+            .replace(Tree::Leaf(PaneStack::new(Arc::clone(&kept))));
+        self.active = 0;
+        self.recency = Recency::default();
+        self.recency.tag(0);
+        self.advise_focus_change(prior);
+
+        Mux::try_get().map(|mux| mux.notify(MuxNotification::TabResized(self.id)));
+        Ok(all)
+    }
+
+    fn spread_stack(&mut self, pane_id: PaneId) -> anyhow::Result<bool> {
+        let header_rows = self.require_header_rows()?;
+        let leaf = self.leaf_of(pane_id)?;
+        let (n, visible) = self
+            .with_leaf_at(leaf, |stack| (stack.len(), stack.visible_index()))
+            .ok_or_else(|| anyhow::anyhow!("tab {} has no leaf {}", self.id, leaf))?;
+        if n < 2 {
+            return Ok(false);
+        }
+
+        // While zoomed the splits still describe the size the tab had when
+        // it was zoomed, and only the zoomed leaf has been resized since.
+        // Fit the splits to the tab's size without resizing any pane, so
+        // that every pane is resized once, below, to its final size.
+        let zoomed = self.zoomed.clone();
+        let zoom_size = self.size;
+        if zoomed.is_some() {
+            self.size = self.size_before_zoom;
+            self.fit_splits_to(zoom_size);
+        }
+
+        let slot = self
+            .slot_of_leaf(leaf)
+            .ok_or_else(|| anyhow::anyhow!("tab {} has no leaf {}", self.id, leaf))?;
+        let widths = match spread_widths(slot.cols, n, SPREAD_MIN_COLS) {
+            Some(widths) => widths,
+            None => {
+                log::info!(
+                    "spread_stack: leaf {} of tab {} is {} columns, too narrow for {} \
+                     panes of at least {} columns",
+                    leaf,
+                    self.id,
+                    slot.cols,
+                    n,
+                    SPREAD_MIN_COLS
+                );
+                if zoomed.is_some() {
+                    // Still zoomed: the splits now describe the current size.
+                    self.size_before_zoom = self.size;
+                    self.size = zoom_size;
+                }
+                return Ok(false);
+            }
+        };
+        let cell_width = slot.pixel_width.checked_div(slot.cols).unwrap_or(0);
+        let slot_of = |cols: usize| TerminalSize {
+            cols,
+            pixel_width: cols * cell_width,
+            ..slot
+        };
+
+        let was_zoomed = zoomed.is_some();
+        match zoomed {
+            Some(zoomed) => {
+                // As toggle_zoom does on unzooming.
+                self.zoomed = None;
+                zoomed.set_zoomed(false);
+            }
+            None => {
+                // Size the members before the tree changes, so that a refusal
+                // leaves the tab as it was, as in add_panes_to_stack.
+                let members = self
+                    .with_leaf_at(leaf, |stack| stack.panes().to_vec())
+                    .unwrap_or_default();
+                for (i, (pane, &width)) in members.iter().zip(&widths).enumerate() {
+                    if let Err(err) = pane.resize(member_size(&slot_of(width), header_rows)) {
+                        let old = member_size(&slot, header_rows);
+                        for pane in &members[..i] {
+                            pane.resize(old).ok();
+                        }
+                        return Err(err.context(format!(
+                            "spread_stack: pane {} refuses its new size",
+                            pane.pane_id()
+                        )));
+                    }
+                }
+            }
+        }
+
+        // Replace the leaf by a chain of horizontal splits, each holding one
+        // member on its left and the rest of the row on its right.
+        let mut cursor = self
+            .pane
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("tab {} has no panes", self.id))?
+            .cursor();
+        cursor = match cursor.go_to_nth_leaf(leaf) {
+            Ok(c) => c,
+            Err(c) => {
+                self.pane.replace(c.tree());
+                anyhow::bail!("tab {} has no leaf {}", self.id, leaf);
+            }
+        };
+        let members = cursor
+            .leaf_mut()
+            .map(|stack| stack.panes().to_vec())
+            .unwrap_or_default();
+        if let Some(stack) = cursor.leaf_mut() {
+            *stack = PaneStack::new(Arc::clone(&members[0]));
+        }
+        let mut row = slot.cols;
+        for i in 1..n {
+            let pane = &members[i];
+            let first = widths[i - 1];
+            let second = row - first - 1;
+            let node = SplitDirectionAndSize {
+                direction: SplitDirection::Horizontal,
+                first: slot_of(first),
+                second: slot_of(second),
+            };
+            // The cursor is on a leaf, so neither of these can fail.
+            cursor = match cursor.split_leaf_and_insert_right(PaneStack::new(Arc::clone(pane))) {
+                Ok(c) | Err(c) => c,
+            };
+            cursor = match cursor.assign_node(Some(node)) {
+                Ok(c) | Err(c) => c,
+            };
+            cursor = match cursor.go_right() {
+                Ok(c) | Err(c) => c,
+            };
+            row = second;
+        }
+        debug_assert_eq!(row, widths[n - 1]);
+        self.pane.replace(cursor.tree());
+
+        // The leaf became n leaves: the leaves after it move along, and the
+        // one that showed the visible member keeps the focus if it had it.
+        let renumber = |idx: usize| {
+            if idx > leaf {
+                idx + n - 1
+            } else if idx == leaf {
+                leaf + visible
+            } else {
+                idx
+            }
+        };
+        self.active = renumber(self.active);
+        self.recency.renumber(renumber);
+
+        if was_zoomed {
+            // Unzoomed above: every leaf gets its slot, each pane once.
+            apply_sizes_from_splits(self.pane.as_ref().unwrap(), &self.size, header_rows);
+        }
+
+        Mux::try_get().map(|mux| mux.notify(MuxNotification::TabResized(self.id)));
+        Ok(true)
     }
 
     fn split_and_insert(
@@ -4869,6 +5192,374 @@ mod test {
             .add_panes_to_stack(1, None, vec![FakePane::new(2, size(24, 80))], 2)
             .is_err());
         assert_eq!(ids(&headerless.iter_all_panes()), vec![1]);
+    }
+
+    /// A `rows` x `cols` tab with one header row whose single leaf stacks
+    /// panes 1..=n in that order, with pane `visible` shown and focused.
+    fn one_stack(n: usize, rows: usize, cols: usize, visible: PaneId) -> (Tab, Vec<Arc<dyn Pane>>) {
+        let tab = Tab::with_header_rows(&size(rows, cols), 1);
+        let member = size(rows - 1, cols);
+        let panes: Vec<Arc<dyn Pane>> = (1..=n).map(|id| FakePane::new(id, member)).collect();
+        tab.assign_pane(&panes[0]);
+        for pane in &panes[1..] {
+            tab.add_pane_to_stack(pane.pane_id() - 1, None, Arc::clone(pane))
+                .unwrap();
+        }
+        tab.set_active_pane(&panes[visible - 1]);
+        (tab, panes)
+    }
+
+    /// The widths `spread_stack` gives `n` members of a `total` column slot.
+    fn even_widths(total: usize, n: usize) -> Vec<usize> {
+        let avail = total - (n - 1);
+        (0..n)
+            .map(|i| avail / n + usize::from(i < avail % n))
+            .collect()
+    }
+
+    fn resize_counts(panes: &[Arc<dyn Pane>]) -> Vec<usize> {
+        panes.iter().map(resize_count).collect()
+    }
+
+    #[test]
+    fn spread_lays_members_side_by_side_in_equal_widths() {
+        let (tab, panes) = one_stack(4, 24, 80, 2);
+        let before = resize_counts(&panes);
+
+        assert!(tab.spread_stack(3).unwrap());
+
+        let stacks = tab.iter_stacks();
+        assert_eq!(stacks.len(), 4);
+        assert!(stacks.iter().all(|s| s.panes.len() == 1));
+        let positioned = tab.iter_panes();
+        assert_eq!(ids(&tab.iter_all_panes()), vec![1, 2, 3, 4]);
+        // 80 columns less 3 dividers is 77: 20 + 19 + 19 + 19.
+        assert_eq!(even_widths(80, 4), vec![20, 19, 19, 19]);
+        assert_eq!(
+            positioned
+                .iter()
+                .map(|p| (p.pane.pane_id(), p.left, p.width, p.top, p.height))
+                .collect::<Vec<_>>(),
+            vec![
+                (1, 0, 20, 1, 23),
+                (2, 21, 19, 1, 23),
+                (3, 41, 19, 1, 23),
+                (4, 61, 19, 1, 23),
+            ]
+        );
+        for (pane, width) in panes.iter().zip(even_widths(80, 4)) {
+            assert_eq!(current_size(pane), size(23, width));
+        }
+        // Every member is resized exactly once.
+        let after = resize_counts(&panes);
+        assert_eq!(
+            after
+                .iter()
+                .zip(&before)
+                .map(|(a, b)| a - b)
+                .collect::<Vec<_>>(),
+            vec![1, 1, 1, 1]
+        );
+        // The pane that was shown keeps the focus.
+        assert_eq!(tab.get_active_pane().unwrap().pane_id(), 2);
+    }
+
+    #[test]
+    fn spread_refuses_when_a_member_would_be_too_narrow() {
+        // 30 columns less 2 dividers leaves 9 columns each: too narrow.
+        let (tab, panes) = one_stack(3, 24, 30, 1);
+        let before = resize_counts(&panes);
+        assert!(!tab.spread_stack(1).unwrap());
+        assert_eq!(tab.iter_stacks().len(), 1);
+        assert_eq!(ids(&tab.iter_stacks()[0].panes), vec![1, 2, 3]);
+        assert_eq!(resize_counts(&panes), before);
+
+        // 32 columns leave exactly 10 each, which is enough.
+        let (tab, _) = one_stack(3, 24, 32, 1);
+        assert!(tab.spread_stack(1).unwrap());
+        assert_eq!(tab.iter_stacks().len(), 3);
+    }
+
+    #[test]
+    fn spread_of_a_single_member_does_nothing() {
+        let (tab, panes) = one_stack(1, 24, 80, 1);
+        let before = resize_counts(&panes);
+        assert!(!tab.spread_stack(1).unwrap());
+        assert_eq!(tab.iter_stacks().len(), 1);
+        assert_eq!(resize_counts(&panes), before);
+    }
+
+    #[test]
+    fn spread_requires_header_rows() {
+        let tab = Tab::new(&size(24, 80));
+        tab.assign_pane(&FakePane::new(1, size(24, 80)));
+        assert!(tab.spread_stack(1).is_err());
+        let (tab, _) = one_stack(2, 24, 80, 1);
+        assert!(tab.spread_stack(9).is_err());
+    }
+
+    #[test]
+    fn spread_renumbers_later_leaves_and_keeps_their_focus() {
+        let (tab, [_, _, p3]) = stacked_tab(); // leaf 0: [1, 2, 3], pane 3 shown
+        let horz = SplitRequest {
+            direction: SplitDirection::Horizontal,
+            ..Default::default()
+        };
+        let split = tab.compute_split_size(0, horz).unwrap();
+        let p4 = FakePane::new(4, split.second);
+        tab.split_and_insert(0, horz, Arc::clone(&p4)).unwrap();
+        assert_eq!(tab.get_active_pane().unwrap().pane_id(), 4);
+        let slot = tab.iter_stacks()[0].width;
+        let p4_before = resize_count(&p4);
+        let p4_size = current_size(&p4);
+
+        assert!(tab.spread_stack(3).unwrap());
+
+        let positioned = tab.iter_panes();
+        assert_eq!(
+            positioned
+                .iter()
+                .map(|p| (p.pane.pane_id(), p.width))
+                .collect::<Vec<_>>(),
+            even_widths(slot, 3)
+                .into_iter()
+                .enumerate()
+                .map(|(i, w)| (i + 1, w))
+                .chain(std::iter::once((4, p4_size.cols)))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(tab.get_active_pane().unwrap().pane_id(), 4);
+        assert!(positioned[3].is_active);
+        assert_eq!(resize_count(&p4), p4_before); // untouched
+        assert_eq!(tab.leaf_index_of(3), Some(2));
+        assert_eq!(current_size(&p3).cols, even_widths(slot, 3)[2]);
+    }
+
+    #[test]
+    fn spread_while_zoomed_unzooms_and_resizes_each_pane_once() {
+        let (tab, panes) = zoomable_tab(); // zoomed leaf [1, 2, 3] (3 shown), leaf [4]
+        let slot = {
+            // The leaf's slot once unzoomed: the tab is 80 wide, split at 50%.
+            let horz = SplitRequest {
+                direction: SplitDirection::Horizontal,
+                ..Default::default()
+            };
+            let unzoomed = Tab::with_header_rows(&size(24, 80), 1);
+            unzoomed.assign_pane(&FakePane::new(9, size(23, 80)));
+            unzoomed.compute_split_size(0, horz).unwrap().first.cols
+        };
+        let before = resize_counts(&panes);
+
+        assert!(tab.spread_stack(3).unwrap());
+
+        assert!(tab.get_zoomed_pane().is_none());
+        let positioned = tab.iter_panes();
+        assert_eq!(
+            positioned
+                .iter()
+                .map(|p| p.pane.pane_id())
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(
+            positioned
+                .iter()
+                .take(3)
+                .map(|p| p.width)
+                .collect::<Vec<_>>(),
+            even_widths(slot, 3)
+        );
+        assert_eq!(tab.get_active_pane().unwrap().pane_id(), 3);
+        let after = resize_counts(&panes);
+        assert_eq!(
+            after
+                .iter()
+                .zip(&before)
+                .map(|(a, b)| a - b)
+                .collect::<Vec<_>>(),
+            vec![1, 1, 1, 1]
+        );
+        for p in &positioned {
+            assert_eq!(current_size(&p.pane).cols, p.width);
+            assert_eq!(current_size(&p.pane).rows, p.height);
+        }
+    }
+
+    #[test]
+    fn break_into_tabs_keeps_one_pane_and_hands_back_all_in_order() {
+        let (tab, [p1, p2, p3]) = stacked_tab(); // leaf 0: [1, 2, 3], pane 3 shown
+        let horz = SplitRequest {
+            direction: SplitDirection::Horizontal,
+            ..Default::default()
+        };
+        let split = tab.compute_split_size(0, horz).unwrap();
+        let p4 = FakePane::new(4, split.second);
+        tab.split_and_insert(0, horz, Arc::clone(&p4)).unwrap();
+        let panes = vec![p1, p2, p3, Arc::clone(&p4)];
+        let before = resize_counts(&panes);
+
+        let all = tab.break_up(4).unwrap();
+
+        assert_eq!(ids(&all), vec![1, 2, 3, 4]);
+        assert_eq!(leaves_of_tab(&tab), vec![vec![4]]);
+        assert_eq!(tab.get_active_pane().unwrap().pane_id(), 4);
+        assert_eq!(current_size(&p4), size(23, 80));
+        let after = resize_counts(&panes);
+        // Only the pane that stays is resized; the tab's new owner sizes the rest.
+        assert_eq!(
+            after
+                .iter()
+                .zip(&before)
+                .map(|(a, b)| a - b)
+                .collect::<Vec<_>>(),
+            vec![0, 0, 0, 1]
+        );
+    }
+
+    #[test]
+    fn break_into_tabs_unzooms() {
+        let (tab, panes) = zoomable_tab(); // zoomed leaf [1, 2, 3] (3 shown), leaf [4]
+        let before = resize_counts(&panes);
+        let all = tab.break_up(3).unwrap();
+        assert_eq!(ids(&all), vec![1, 2, 3, 4]);
+        assert!(tab.get_zoomed_pane().is_none());
+        assert_eq!(leaves_of_tab(&tab), vec![vec![3]]);
+        assert_eq!(current_size(&panes[2]), size(23, 80));
+        let after = resize_counts(&panes);
+        assert_eq!(
+            after
+                .iter()
+                .zip(&before)
+                .map(|(a, b)| a - b)
+                .collect::<Vec<_>>(),
+            vec![0, 0, 1, 0]
+        );
+    }
+
+    #[test]
+    fn break_into_tabs_of_a_single_pane_changes_nothing() {
+        let (tab, panes) = one_stack(1, 24, 80, 1);
+        let before = resize_counts(&panes);
+        assert_eq!(ids(&tab.break_up(1).unwrap()), vec![1]);
+        assert_eq!(resize_counts(&panes), before);
+        assert!(tab.break_up(7).is_err());
+    }
+
+    #[test]
+    fn break_into_tabs_refused_resize_changes_nothing() {
+        let (tab, [_, _, p3]) = stacked_tab();
+        set_fail_resize(&p3, true);
+        assert!(tab.break_up(3).is_err());
+        assert_eq!(leaves_of_tab(&tab), vec![vec![1, 2, 3]]);
+    }
+
+    /// A `rows` x 80 tab with `h` header rows split once at 50%, left and
+    /// right, pane 2 (right) active.
+    fn side_by_side(h: usize, rows: usize) -> (Tab, Vec<Arc<dyn Pane>>) {
+        let tab = Tab::with_header_rows(&size(rows, 80), h);
+        let p1 = FakePane::new(1, member_size(&size(rows, 80), h));
+        tab.assign_pane(&p1);
+        let horz = SplitRequest {
+            direction: SplitDirection::Horizontal,
+            ..Default::default()
+        };
+        let split = tab.compute_split_size(0, horz).unwrap();
+        let p2 = FakePane::new(2, member_size(&split.second, h));
+        tab.split_and_insert(0, horz, Arc::clone(&p2)).unwrap();
+        (tab, vec![p1, p2])
+    }
+
+    #[test]
+    fn header_rows_follow_turning_on_gives_every_leaf_a_strip_row() {
+        let (tab, panes) = side_by_side(0, 24);
+        let before = resize_counts(&panes);
+        assert!(tab.set_header_rows(1));
+        assert_eq!(tab.header_rows(), 1);
+        for p in tab.iter_panes() {
+            assert_eq!((p.top, p.height), (1, 23));
+            assert_eq!(current_size(&p.pane).rows, 23);
+            assert_eq!(current_size(&p.pane).cols, p.width);
+        }
+        let after = resize_counts(&panes);
+        assert_eq!(
+            after
+                .iter()
+                .zip(&before)
+                .map(|(a, b)| a - b)
+                .collect::<Vec<_>>(),
+            vec![1, 1]
+        );
+        // Asking again changes nothing.
+        assert!(!tab.set_header_rows(1));
+        assert_eq!(resize_counts(&panes), after);
+    }
+
+    #[test]
+    fn header_rows_follow_turning_off_without_stacks_takes_the_row_back() {
+        let (tab, panes) = side_by_side(1, 24);
+        let before = resize_counts(&panes);
+        assert!(tab.set_header_rows(0));
+        assert_eq!(tab.header_rows(), 0);
+        for p in tab.iter_panes() {
+            assert_eq!((p.top, p.height), (0, 24));
+            assert_eq!(current_size(&p.pane).rows, 24);
+        }
+        let after = resize_counts(&panes);
+        assert_eq!(
+            after
+                .iter()
+                .zip(&before)
+                .map(|(a, b)| a - b)
+                .collect::<Vec<_>>(),
+            vec![1, 1]
+        );
+    }
+
+    #[test]
+    fn header_rows_follow_turning_off_keeps_the_strip_of_a_tab_with_a_stack() {
+        let (tab, panes) = stacked_tab();
+        let before = resize_counts(&panes);
+        assert!(!tab.set_header_rows(0));
+        assert_eq!(tab.header_rows(), 1);
+        assert_eq!(resize_counts(&panes), before);
+    }
+
+    #[test]
+    fn header_rows_follow_skips_a_tab_with_no_room_for_the_row() {
+        let tab = Tab::new(&size(1, 80));
+        let p1 = FakePane::new(1, size(1, 80));
+        tab.assign_pane(&p1);
+        assert!(!tab.set_header_rows(1));
+        assert_eq!(tab.header_rows(), 0);
+        assert_eq!(resize_count(&p1), 0);
+    }
+
+    #[test]
+    fn header_rows_follow_in_a_zoomed_tab_resizes_each_pane_once() {
+        let (tab, panes) = side_by_side(0, 24);
+        tab.set_zoomed(true); // pane 2 fills the tab
+        let before = resize_counts(&panes);
+        assert!(tab.set_header_rows(1));
+        // The zoomed pane is the whole tab less the strip row.
+        assert_eq!(current_size(&panes[1]), size(23, 80));
+        assert_eq!(current_size(&panes[0]).rows, 23);
+        let after = resize_counts(&panes);
+        assert_eq!(
+            after
+                .iter()
+                .zip(&before)
+                .map(|(a, b)| a - b)
+                .collect::<Vec<_>>(),
+            vec![1, 1]
+        );
+        tab.set_zoomed(false);
+        for p in tab.iter_panes() {
+            assert_eq!((p.top, p.height), (1, 23));
+        }
+    }
+
+    fn leaves_of_tab(tab: &Tab) -> Vec<Vec<PaneId>> {
+        tab.iter_stacks().iter().map(|s| ids(&s.panes)).collect()
     }
 
     fn is_send_and_sync<T: Send + Sync>() -> bool {

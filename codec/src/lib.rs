@@ -442,7 +442,7 @@ macro_rules! pdu {
 /// The overall version of the codec.
 /// This must be bumped when backwards incompatible changes
 /// are made to the types and protocol.
-pub const CODEC_VERSION: usize = 51;
+pub const CODEC_VERSION: usize = 52;
 
 // Defines the Pdu enum.
 // Each struct has an explicit identifying number.
@@ -512,6 +512,8 @@ pdu! {
     MovePaneToStack: 69,
     MoveTab: 70,
     MoveTabResponse: 71,
+    SpreadStack: 72,
+    MovePanesToNewTabs: 73,
 }
 
 impl Pdu {
@@ -530,7 +532,9 @@ impl Pdu {
             | Self::SpawnV2(_)
             | Self::SpawnPaneInStack(_)
             | Self::MovePaneToStack(_)
-            | Self::MoveTab(_) => true,
+            | Self::MoveTab(_)
+            | Self::SpreadStack(_)
+            | Self::MovePanesToNewTabs(_) => true,
             _ => false,
         }
     }
@@ -710,6 +714,23 @@ pub struct MovePaneToNewTab {
 pub struct MoveTab {
     pub tab_id: TabId,
     pub dest: TabDest,
+}
+
+/// Lay the members of the stack holding `pane_id` out side by side in
+/// equal widths; see `Tab::spread_stack`. As with SpawnPaneInStack the
+/// server finds the tab from the pane. It answers with a UnitResponse,
+/// whether or not there was anything to spread.
+#[derive(Deserialize, Serialize, PartialEq, Debug)]
+pub struct SpreadStack {
+    pub pane_id: PaneId,
+}
+
+/// Make every pane of tab `tab_id`, hidden stack members included, a tab
+/// of its own in the same window; see `Mux::move_panes_to_new_tabs`. The
+/// server answers with a UnitResponse.
+#[derive(Deserialize, Serialize, PartialEq, Debug)]
+pub struct MovePanesToNewTabs {
+    pub tab_id: TabId,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Debug)]
@@ -1369,6 +1390,14 @@ mod test {
             },
             Pdu::decode(encoded.as_slice()).unwrap()
         );
+    }
+
+    #[test]
+    fn spread_and_split_round_trip() {
+        round_trips(|| Pdu::SpreadStack(SpreadStack { pane_id: 7 }));
+        round_trips(|| Pdu::MovePanesToNewTabs(MovePanesToNewTabs { tab_id: 3 }));
+        assert!(Pdu::SpreadStack(SpreadStack { pane_id: 7 }).is_user_input());
+        assert!(Pdu::MovePanesToNewTabs(MovePanesToNewTabs { tab_id: 3 }).is_user_input());
     }
 
     #[test]

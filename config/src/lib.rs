@@ -587,6 +587,10 @@ impl ConfigInner {
         } = Config::load();
 
         self.warnings = warnings;
+        let loaded_from = file_name
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "built-in defaults".to_string());
 
         // Before we process the success/failure, extract and update
         // any paths that we should be watching
@@ -623,7 +627,13 @@ impl ConfigInner {
                 if let Some(lua) = lua {
                     LUA_PIPE.sender.try_send(lua).ok();
                 }
-                log::debug!("Reloaded configuration! generation={}", self.generation);
+                // Info, so that a log shows whether a long running process,
+                // such as the mux server, picked up an edit.
+                log::info!(
+                    "loaded configuration generation {} from {}",
+                    self.generation,
+                    loaded_from
+                );
             }
             Err(err) => {
                 let err = format!("{:#}", err);

@@ -1630,6 +1630,27 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
             menubar: &["Window"],
             icon: None,
         },
+        SpreadPaneStack => CommandDef {
+            brief: "把当前框里的标签平分成并排的窗格".into(),
+            doc: "把当前窗格所在堆叠里的每个窗格，按标签顺序左右并排、平分这个框的宽度".into(),
+            keys: vec![(
+                Modifiers::CTRL
+                    .union(Modifiers::ALT)
+                    .union(Modifiers::SHIFT),
+                "e".into(),
+            )],
+            args: &[ArgType::ActivePane],
+            menubar: &["Window"],
+            icon: None,
+        },
+        MovePanesToNewTabs => CommandDef {
+            brief: "把当前页签的每个窗格拆成独立页签".into(),
+            doc: "当前页签里的每个窗格，包括叠在后面的，都变成一个独立的页签，按原来的顺序放在原处".into(),
+            keys: vec![],
+            args: &[ArgType::ActiveTab],
+            menubar: &["Window"],
+            icon: None,
+        },
         TogglePaneZoomState => CommandDef {
             brief: "Toggle Pane Zoom".into(),
             doc: "Toggles the zoom state for the current pane".into(),
@@ -2245,7 +2266,9 @@ fn compute_default_actions() -> Vec<KeyAssignment> {
             MovePaneToStack(PaneDirection::Right),
             MovePaneToStack(PaneDirection::Up),
             MovePaneToStack(PaneDirection::Down),
+            SpreadPaneStack,
         ]);
     }
+    actions.push(MovePanesToNewTabs);
     actions
 }

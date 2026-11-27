@@ -792,6 +792,7 @@ impl crate::TermWindow {
             }
             Some(UIItemType::PaneTab { .. })
             | Some(UIItemType::PaneTabClose { .. })
+            | Some(UIItemType::PaneTabSpread { .. })
             | Some(UIItemType::PaneTabBar { .. }) => self.strip_over(source.pane_id(), x, y),
             // Not on anything drawn over the panes: maybe on a split.
             None => self.split_over(source.pane_id(), x, y),

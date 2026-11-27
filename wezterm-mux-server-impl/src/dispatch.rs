@@ -16,6 +16,24 @@ pub trait AsRawDesc: std::os::windows::io::AsRawSocket + std::os::windows::io::A
 impl AsRawDesc for UnixStream {}
 impl AsRawDesc for AsyncSslStream {}
 
+/// Whether `err` only says that the client went away: it closed the
+/// connection, or its process ended. Windows reports that as a reset
+/// (os error 10054) where unix systems say end of file or broken pipe.
+pub fn is_disconnect(err: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    err.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().map_or(false, |io| {
+            matches!(
+                io.kind(),
+                ErrorKind::UnexpectedEof
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+            )
+        })
+    })
+}
+
 #[derive(Debug)]
 enum Item {
     Notif(MuxNotification),
@@ -237,5 +255,45 @@ where
                 return Ok(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::is_disconnect;
+    use anyhow::Context;
+    use std::io::{Error, ErrorKind};
+
+    fn wrapped(kind: ErrorKind) -> anyhow::Error {
+        Err::<(), _>(Error::new(kind, "os error"))
+            .context("reading Pdu from client")
+            .unwrap_err()
+    }
+
+    #[test]
+    fn disconnect_kinds_are_recognised_through_context() {
+        for kind in [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::BrokenPipe,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+        ] {
+            assert!(is_disconnect(&wrapped(kind)), "{:?}", kind);
+        }
+    }
+
+    #[test]
+    fn disconnect_does_not_cover_other_errors() {
+        assert!(!is_disconnect(&wrapped(ErrorKind::PermissionDenied)));
+        assert!(!is_disconnect(&anyhow::anyhow!("decoding a PDU: bad tag")));
+    }
+
+    #[test]
+    fn disconnect_on_windows_is_a_reset() {
+        // os error 10054, as logged by the mux server on Windows.
+        #[cfg(windows)]
+        assert!(is_disconnect(&anyhow::Error::new(
+            Error::from_raw_os_error(10054)
+        )));
     }
 }

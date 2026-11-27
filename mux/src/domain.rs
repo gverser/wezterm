@@ -234,6 +234,32 @@ pub trait Domain: Downcast + Send + Sync {
         }
     }
 
+    /// Lays the members of the stack holding `pane_id`, which is in tab
+    /// `tab_id`, out side by side; see `Tab::spread_stack`. Remote domains
+    /// override this to ask their server.
+    async fn spread_stack(&self, tab_id: TabId, pane_id: PaneId) -> anyhow::Result<bool> {
+        let tab = Mux::get()
+            .get_tab(tab_id)
+            .ok_or_else(|| anyhow::anyhow!("Invalid tab id {}", tab_id))?;
+        tab.spread_stack(pane_id)
+    }
+
+    /// Whether this process lays out the tabs of this domain, so that their
+    /// header rows follow `enable_pane_tab_bar` when it changes (see
+    /// `Mux::set_header_rows_of_tabs`). Domains whose tabs are laid out
+    /// elsewhere, a mux server's or tmux's, return false.
+    fn header_rows_follow_config(&self) -> bool {
+        true
+    }
+
+    /// The mux calls this on the domain of a tab whose panes are each to
+    /// become a tab of their own (see `Mux::move_panes_to_new_tabs`), to
+    /// let the domain do it. If this returns Ok(false), the mux does it
+    /// itself; remote domains ask their server and return Ok(true).
+    async fn move_panes_to_new_tabs(&self, _tab_id: TabId) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     /// The mux calls this on the domain of a tab that is being moved (see
     /// `Mux::move_tab`), to let the domain do the move, returning the
     /// window the tab ends up in. If this returns Ok(None), the mux moves

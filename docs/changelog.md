@@ -22,6 +22,13 @@ usually the best available version.
 As features stabilize some brief notes about them will accumulate here.
 
 #### Changed
+* The mux server no longer logs an error each time a client goes away, such
+  as at the end of every `wezterm cli` command (on Windows,
+  `os error 10054`); that is logged at debug level now. Every process logs at
+  info level which configuration file it loaded, also on a reload.
+* Connected to a mux server, the GUI fetches the server's layout once for a
+  burst of changes instead of once per change, and once rather than twice for
+  a change it asked for.
 * ssh: with the default `libssh` backend, a host's key fingerprint is shown
   as OpenSSH writes it, `SHA256:` and base64, rather than as hex pairs, so
   that it can be checked against `ssh-keygen -lf` and what the server's admin
@@ -143,6 +150,20 @@ As features stabilize some brief notes about them will accumulate here.
   [SpawnCommandInPaneStack](config/lua/keyassignment/SpawnCommandInPaneStack.md),
   [ActivatePaneStackRelative](config/lua/keyassignment/ActivatePaneStackRelative.md)
   and [MovePaneToStack](config/lua/keyassignment/MovePaneToStack.md).
+* Spreading a stack out: the `◫` at the right end of a strip, or
+  `CTRL+SHIFT+ALT+E`, lays the terminals stacked in that split out side by
+  side in equal widths, each a split of its own, in one step. See
+  [SpreadPaneStack](config/lua/keyassignment/SpreadPaneStack.md).
+* [MovePanesToNewTabs](config/lua/keyassignment/MovePanesToNewTabs.md), in the
+  command palette, makes every terminal of the current window tab a window tab
+  of its own, where the window tab was.
+* [wezterm cli move-tab](cli/cli/move-tab.md) moves a whole window tab into
+  another window, a new window, beside a pane or into a pane's stack, as
+  dragging it does.
+* Turning [enable_pane_tab_bar](config/lua/config/enable_pane_tab_bar.md) on
+  or off now also gives existing window tabs strips, or takes them away, when
+  the configuration is reloaded; before, only window tabs created afterwards
+  followed it.
 * Dragging tabs, after VS Code: drag a window tab, or a tab on the strip of a
   split, near an edge of a split to put it beside that split, into the middle
   of a split or onto its strip to add it to that split's stack, or back onto

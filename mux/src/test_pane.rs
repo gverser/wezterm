@@ -234,6 +234,7 @@ impl Pane for FakePane {
 pub(crate) struct TestDomain {
     id: DomainId,
     name: String,
+    lays_out_tabs: bool,
 }
 
 impl TestDomain {
@@ -241,6 +242,16 @@ impl TestDomain {
         Arc::new(Self {
             id,
             name: format!("test{}", id),
+            lays_out_tabs: true,
+        })
+    }
+
+    /// A domain whose tabs are laid out elsewhere, as a client's or tmux's.
+    pub(crate) fn remote(id: DomainId) -> Arc<dyn crate::domain::Domain> {
+        Arc::new(Self {
+            id,
+            name: format!("test{}", id),
+            lays_out_tabs: false,
         })
     }
 }
@@ -272,5 +283,8 @@ impl crate::domain::Domain for TestDomain {
     }
     fn state(&self) -> crate::domain::DomainState {
         crate::domain::DomainState::Attached
+    }
+    fn header_rows_follow_config(&self) -> bool {
+        self.lays_out_tabs
     }
 }

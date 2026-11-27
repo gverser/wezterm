@@ -244,6 +244,12 @@ pub enum UIItemType {
         tab_id: TabId,
         pane_id: PaneId,
     },
+    /// The button at the right end of a pane stack's strip that spreads
+    /// the stack out side by side; `leaf` as in `PaneTabBar`.
+    PaneTabSpread {
+        tab_id: TabId,
+        leaf: usize,
+    },
     /// A whole pane stack strip; tabs and close buttons are registered on
     /// top of it, so this only catches the empty area. `leaf` is the
     /// topological leaf index, as in `PositionedStack::index`.
@@ -3652,6 +3658,25 @@ impl TermWindow {
                 };
                 self.spawn_move_pane_to_stack(pane.pane_id(), target, index);
             }
+            SpreadPaneStack => {
+                let tab = match self.pane_stack_tab("SpreadPaneStack") {
+                    Some(tab) => tab,
+                    None => return Ok(PerformAssignmentResult::Handled),
+                };
+                if let Some(pane) = tab.get_active_pane() {
+                    self.spawn_spread_stack(pane.pane_id());
+                }
+            }
+            MovePanesToNewTabs => {
+                let mux = Mux::get();
+                let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
+                    Some(tab) => tab,
+                    None => return Ok(PerformAssignmentResult::Handled),
+                };
+                if self.tab_state(tab.tab_id()).overlay.is_none() {
+                    self.spawn_move_panes_to_new_tabs(tab.tab_id());
+                }
+            }
             ActivatePaneDirection(direction) => {
                 let mux = Mux::get();
                 let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
@@ -3870,6 +3895,36 @@ impl TermWindow {
             // output. Without this the strip would show the old order until
             // something else repainted, and the next drag would be measured
             // against the old frame's positions with the new order.
+            if let Some(window) = window {
+                window.invalidate();
+            }
+        })
+        .detach();
+    }
+
+    /// Spreads the stack holding `pane_id` out side by side, for the
+    /// SpreadPaneStack key assignment and the strip's spread button.
+    fn spawn_spread_stack(&self, pane_id: PaneId) {
+        let window = self.window.clone();
+        promise::spawn::spawn(async move {
+            if let Err(err) = Mux::get().spread_stack(pane_id).await {
+                log::error!("spreading the stack of pane {}: {:#}", pane_id, err);
+            }
+            // As in spawn_move_pane_to_stack: connected to a mux server,
+            // nothing repaints for the resync that brought the new layout.
+            if let Some(window) = window {
+                window.invalidate();
+            }
+        })
+        .detach();
+    }
+
+    fn spawn_move_panes_to_new_tabs(&self, tab_id: TabId) {
+        let window = self.window.clone();
+        promise::spawn::spawn(async move {
+            if let Err(err) = Mux::get().move_panes_to_new_tabs(tab_id).await {
+                log::error!("moving the panes of tab {} to new tabs: {:#}", tab_id, err);
+            }
             if let Some(window) = window {
                 window.invalidate();
             }

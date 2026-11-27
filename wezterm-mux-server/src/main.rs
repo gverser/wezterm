@@ -298,6 +298,7 @@ async fn async_run(cmd: Option<CommandBuilder>) -> anyhow::Result<()> {
             if let Err(err) = update_mux_domains_for_server(&config::configuration()) {
                 log::error!("Error updating mux domains: {:#}", err);
             }
+            Mux::get().set_header_rows_of_tabs(mux::tab::configured_header_rows());
         })
         .detach();
         true

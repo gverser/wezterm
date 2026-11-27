@@ -362,6 +362,11 @@ impl TmuxDomain {
 
 #[async_trait(?Send)]
 impl Domain for TmuxDomain {
+    /// tmux lays its windows out itself, and they have no strips.
+    fn header_rows_follow_config(&self) -> bool {
+        false
+    }
+
     async fn spawn(
         &self,
         _size: TerminalSize,

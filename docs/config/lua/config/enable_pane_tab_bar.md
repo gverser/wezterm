@@ -15,16 +15,24 @@ tab is selected is shown; the others keep running, stacked behind it.
 config.enable_pane_tab_bar = true
 ```
 
-The setting is read when a window tab is created. Window tabs that already
-exist keep what they had, and changing the configuration does not add or remove
-the strips on them. There are two exceptions:
+Changing the setting also changes the window tabs that already exist, as soon
+as the configuration is reloaded: turning it on gives each of them strips, and
+turning it off takes them away again. Each terminal is resized once, by the row
+that comes or goes. Some window tabs keep what they had:
 
- * A window tab made by taking a pane out of another one, such as with
-   [wezterm cli move-pane-to-new-tab](../../../cli/cli/move-pane-to-new-tab.md)
-   or the `MoveToNewTab` and `MoveToNewWindow` modes of
-   [PaneSelect](../keyassignment/PaneSelect.md), takes the setting of the
-   window tab it came from, whatever the option says now.
+ * A window tab with terminals stacked in a split keeps its strips when the
+   option is turned off, so that the terminals behind the one shown can still
+   be reached. It is looked at again the next time the configuration is
+   loaded.
+ * A window tab with a split too short to take the extra row keeps none.
  * A tmux window tab never has a tab strip.
+
+A window tab made by taking a pane out of another one, such as with
+[wezterm cli move-pane-to-new-tab](../../../cli/cli/move-pane-to-new-tab.md),
+[MovePanesToNewTabs](../keyassignment/MovePanesToNewTabs.md) or the
+`MoveToNewTab` and `MoveToNewWindow` modes of
+[PaneSelect](../keyassignment/PaneSelect.md), takes the setting of the window
+tab it came from.
 
 When you connect to a mux server, the server's configuration decides. The side
 that owns the window tab decides whether the strip takes a row, because both
@@ -41,6 +49,7 @@ sides must agree on how tall each pane is.
 | Drag a tab onto the window tab bar | Make that terminal a window tab of its own, in the gap the line marks. If it was the only terminal of its window tab, that window tab moves instead |
 | Drag a tab outside every wezterm window (Windows) | Open a new window with that terminal in it |
 | Double click empty space on a strip | Start a new terminal in that split's stack |
+| Click the `◫` at the right end of a strip | Lay the stack out side by side: every terminal of it becomes a split of its own, in equal widths; see [SpreadPaneStack](../keyassignment/SpreadPaneStack.md). The `◫` is only there when the split holds more than one terminal |
 
 A dragged strip tab always moves the one terminal it shows. The split it goes
 to can be in another window tab, or on Windows in another window of the same
@@ -64,11 +73,17 @@ stays: the split that is zoomed is shown with its strip along the top, and
 switching tabs within it keeps the zoom.
 
 The same operations are available from the keyboard, and from the command
-palette once this option is on. None of them has a default key assignment:
+palette once this option is on. Only spreading a stack out has a default key
+assignment, `CTRL+SHIFT+ALT+E`:
 
  * [SpawnCommandInPaneStack](../keyassignment/SpawnCommandInPaneStack.md)
  * [ActivatePaneStackRelative](../keyassignment/ActivatePaneStackRelative.md)
  * [MovePaneToStack](../keyassignment/MovePaneToStack.md)
+ * [SpreadPaneStack](../keyassignment/SpreadPaneStack.md)
+
+To make every terminal of a window tab a window tab of its own again, use
+[MovePanesToNewTabs](../keyassignment/MovePanesToNewTabs.md), from the command
+palette whether or not this option is on.
 
 The strip takes its colors from the
 [tab_bar](../../appearance.md#tab-bar-appearance-colors) color settings.
@@ -78,3 +93,5 @@ See also:
  * [SpawnCommandInPaneStack](../keyassignment/SpawnCommandInPaneStack.md)
  * [ActivatePaneStackRelative](../keyassignment/ActivatePaneStackRelative.md)
  * [MovePaneToStack](../keyassignment/MovePaneToStack.md)
+ * [SpreadPaneStack](../keyassignment/SpreadPaneStack.md)
+ * [MovePanesToNewTabs](../keyassignment/MovePanesToNewTabs.md)

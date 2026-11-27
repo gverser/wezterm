@@ -470,3 +470,139 @@ fn split_pane_refuses_to_move_a_pane_from_another_domain() {
     assert!(err.to_string().contains("domain"), "{:#}", err);
     assert_eq!(leaves_of(&b), vec![vec![2], vec![3]]);
 }
+
+/// Window `w`'s tabs, each as the ids of its panes.
+fn panes_by_tab(f: &Fixture, w: WindowId) -> Vec<Vec<PaneId>> {
+    f.mux
+        .get_window(w)
+        .unwrap()
+        .iter()
+        .map(|tab| ids(&tab.iter_all_panes()))
+        .collect()
+}
+
+/// Tab `a` of leaves [1], [2, 4] (4 shown and active), [3], between tabs
+/// [10] and [20] of window w, all 160 columns wide; returns (w, x, a, y).
+fn break_up_fixture(f: &Fixture) -> (WindowId, Arc<Tab>, Arc<Tab>, Arc<Tab>) {
+    // Wide enough that the middle leaf (39 columns) can be spread in two.
+    let x = tab_sized(f, D1, 1, size(24, 160), &[10]);
+    let a = tab_sized(f, D1, 1, size(24, 160), &[1, 2, 3]);
+    let y = tab_sized(f, D1, 1, size(24, 160), &[20]);
+    let p4 = FakePane::in_domain(4, size(23, 39), D1);
+    f.mux.add_pane(&p4).unwrap();
+    a.add_pane_to_stack(2, None, Arc::clone(&p4)).unwrap();
+    // Showing it in its stack does not move the focus there; do that too.
+    a.set_active_pane(&p4);
+    let w = window_with(f, &[&x, &a, &y]);
+    (w, x, a, y)
+}
+
+#[test]
+fn move_panes_to_new_tabs_puts_each_pane_where_the_tab_was() {
+    let f = fixture();
+    let (w, x, a, y) = break_up_fixture(&f);
+    f.mux.get_window_mut(w).unwrap().save_and_then_set_active(1);
+    let panes = a.iter_all_panes();
+    assert_eq!(ids(&panes), vec![1, 2, 4, 3]);
+    let before: Vec<usize> = panes.iter().map(resize_count).collect();
+
+    block_on(f.mux.move_panes_to_new_tabs(a.tab_id())).unwrap();
+
+    assert_eq!(
+        panes_by_tab(&f, w),
+        vec![vec![10], vec![1], vec![2], vec![4], vec![3], vec![20]]
+    );
+    let tabs = tabs_of(&f, w);
+    assert_eq!(
+        (tabs[0], tabs[3], tabs[5]),
+        (x.tab_id(), a.tab_id(), y.tab_id())
+    );
+    // The tab keeps its active pane and stays the active tab.
+    assert_eq!(active_tab_of(&f, w), a.tab_id());
+    // Each pane is resized exactly once, to a whole tab less its strip.
+    for (pane, before) in panes.iter().zip(before) {
+        assert_eq!(resize_count(pane), before + 1, "pane {}", pane.pane_id());
+        assert_eq!(current_size(pane), size(23, 160), "pane {}", pane.pane_id());
+    }
+    for tab in f.mux.get_window(w).unwrap().iter() {
+        assert_eq!(tab.header_rows(), 1);
+    }
+}
+
+#[test]
+fn move_panes_to_new_tabs_keeps_another_active_tab_active() {
+    let f = fixture();
+    let (w, _x, a, y) = break_up_fixture(&f);
+    f.mux.get_window_mut(w).unwrap().save_and_then_set_active(2);
+    assert_eq!(active_tab_of(&f, w), y.tab_id());
+
+    block_on(f.mux.move_panes_to_new_tabs(a.tab_id())).unwrap();
+
+    assert_eq!(tabs_of(&f, w).len(), 6);
+    assert_eq!(active_tab_of(&f, w), y.tab_id());
+}
+
+#[test]
+fn move_panes_to_new_tabs_of_a_single_pane_tab_does_nothing() {
+    let f = fixture();
+    let x = tab_in(&f, D1, 1, &[10]);
+    let a = tab_in(&f, D1, 1, &[1]);
+    let w = window_with(&f, &[&x, &a]);
+    block_on(f.mux.move_panes_to_new_tabs(a.tab_id())).unwrap();
+    assert_eq!(tabs_of(&f, w), vec![x.tab_id(), a.tab_id()]);
+}
+
+#[test]
+fn spread_stack_through_the_mux() {
+    let f = fixture();
+    let (_w, _x, a, _y) = break_up_fixture(&f);
+    assert_eq!(leaves_of(&a), vec![vec![1], vec![2, 4], vec![3]]);
+    assert!(block_on(f.mux.spread_stack(4)).unwrap());
+    assert_eq!(leaves_of(&a), vec![vec![1], vec![2], vec![4], vec![3]]);
+    assert_eq!(a.get_active_pane().unwrap().pane_id(), 4);
+}
+
+#[test]
+fn header_rows_follow_applies_to_the_tabs_of_domains_that_lay_them_out() {
+    let f = fixture();
+    const REMOTE: DomainId = 9003;
+    f.mux.add_domain(&TestDomain::remote(REMOTE));
+    let a = tab_in(&f, D1, 0, &[1, 2]);
+    let b = tab_in(&f, D2, 0, &[3]);
+    let c = tab_in(&f, REMOTE, 0, &[4]);
+    let _w = window_with(&f, &[&a, &b, &c]);
+
+    assert_eq!(f.mux.set_header_rows_of_tabs(1), 2);
+    assert_eq!(
+        (a.header_rows(), b.header_rows(), c.header_rows()),
+        (1, 1, 0)
+    );
+    // Already there: nothing to do.
+    assert_eq!(f.mux.set_header_rows_of_tabs(1), 0);
+    assert_eq!(f.mux.set_header_rows_of_tabs(0), 2);
+    assert_eq!((a.header_rows(), b.header_rows()), (0, 0));
+}
+
+#[test]
+fn move_pane_to_new_tab_resizes_the_pane_once() {
+    for header_rows in [0, 1] {
+        let f = fixture();
+        let a = tab_in(&f, D1, header_rows, &[1, 2]);
+        let w = window_with(&f, &[&a]);
+        let p2 = a
+            .iter_all_panes()
+            .into_iter()
+            .find(|p| p.pane_id() == 2)
+            .unwrap();
+        let before = resize_count(&p2);
+        block_on(f.mux.move_pane_to_new_tab(2, Some(w), None, None)).unwrap();
+        assert_eq!(resize_count(&p2), before + 1, "header_rows {}", header_rows);
+        assert_eq!(
+            current_size(&p2),
+            size(24 - header_rows, 80),
+            "header_rows {}",
+            header_rows
+        );
+        drop(f);
+    }
+}

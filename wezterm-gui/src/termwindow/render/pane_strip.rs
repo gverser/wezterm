@@ -172,6 +172,10 @@ impl crate::TermWindow {
                 let item_type = match hit.kind {
                     StripHitKind::Tab(pane_id) => UIItemType::PaneTab { tab_id, pane_id },
                     StripHitKind::Close(pane_id) => UIItemType::PaneTabClose { tab_id, pane_id },
+                    StripHitKind::Spread => UIItemType::PaneTabSpread {
+                        tab_id,
+                        leaf: stack.index,
+                    },
                 };
                 self.ui_items.push(UIItem {
                     x: (left + hit.x as f32 * cell_width) as usize,

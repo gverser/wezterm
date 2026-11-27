@@ -639,6 +639,8 @@ pub enum KeyAssignment {
     SpawnCommandInPaneStack(SpawnCommand),
     ActivatePaneStackRelative(isize),
     MovePaneToStack(PaneDirection),
+    SpreadPaneStack,
+    MovePanesToNewTabs,
     PaneSelect(PaneSelectArguments),
     CharSelect(CharSelectArguments),
 
@@ -755,6 +757,8 @@ mod test {
             KeyAssignment::SpawnCommandInPaneStack(SpawnCommand::default()),
             KeyAssignment::ActivatePaneStackRelative(-1),
             KeyAssignment::MovePaneToStack(PaneDirection::Left),
+            KeyAssignment::SpreadPaneStack,
+            KeyAssignment::MovePanesToNewTabs,
         ];
         for action in actions {
             let value = action.to_dynamic();

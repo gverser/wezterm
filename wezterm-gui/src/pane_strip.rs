@@ -32,6 +32,8 @@ pub struct StripStyle {
 pub enum StripHitKind {
     Tab(PaneId),
     Close(PaneId),
+    /// The button that spreads the stack out side by side.
+    Spread,
 }
 
 /// `x` and `width` are in cells, measured from the left edge of the strip.
@@ -47,6 +49,12 @@ pub struct StripLayout {
     pub hits: Vec<StripHit>,
 }
 
+/// The spread button: a blank, then this glyph, at the right end of the
+/// strip of a stack with more than one member. JetBrains Mono, the default
+/// font, has it, so drawing it needs no fallback font.
+const SPREAD_GLYPH: &str = "◫";
+const SPREAD_WIDTH: usize = 2;
+
 pub fn layout_strip(
     tabs: &[StripTab],
     leaf_is_active: bool,
@@ -56,19 +64,23 @@ pub fn layout_strip(
     let mut cells: Vec<Cell> = Vec::with_capacity(width);
     let mut hits = vec![];
     let n = tabs.len();
+    // Nothing to spread with one member; and a strip too narrow for the
+    // button and one squeezed tab keeps all its room for the tabs.
+    let spread = n > 1 && width >= SPREAD_WIDTH + MIN_TAB;
+    let tabs_width = if spread { width - SPREAD_WIDTH } else { width };
 
-    if width > 0 && n > 0 {
+    if tabs_width > 0 && n > 0 {
         let naturals: Vec<usize> = tabs.iter().map(natural_width).collect();
-        let (first, widths): (usize, Vec<usize>) = if naturals.iter().sum::<usize>() <= width {
+        let (first, widths): (usize, Vec<usize>) = if naturals.iter().sum::<usize>() <= tabs_width {
             (0, naturals)
-        } else if n * MIN_TAB <= width {
-            let cap = MIN_TAB.max(width / n);
+        } else if n * MIN_TAB <= tabs_width {
+            let cap = MIN_TAB.max(tabs_width / n);
             (0, naturals.iter().map(|&w| w.min(cap)).collect())
         } else {
             // Not even MIN_TAB per tab fits: show a window of equal-width
             // tabs that contains the visible one, centred where possible.
-            let tab_w = MIN_TAB.min(width);
-            let k = (width / MIN_TAB).max(1).min(n);
+            let tab_w = MIN_TAB.min(tabs_width);
+            let k = (tabs_width / MIN_TAB).max(1).min(n);
             let visible = tabs.iter().position(|t| t.is_visible).unwrap_or(0);
             let first = visible.saturating_sub((k - 1) / 2).min(n - k);
             (first, vec![tab_w; k])
@@ -101,13 +113,28 @@ pub fn layout_strip(
 
         let hidden_left = first > 0;
         let hidden_right = first + widths.len() < n;
-        cells.resize(width, Cell::blank_with_attrs(style.background.clone()));
+        cells.resize(tabs_width, Cell::blank_with_attrs(style.background.clone()));
         if hidden_left {
             cells[0] = Cell::new('‹', style.hidden.clone());
         }
         if hidden_right {
-            cells[width - 1] = Cell::new('›', style.hidden.clone());
+            cells[tabs_width - 1] = Cell::new('›', style.hidden.clone());
         }
+    }
+
+    if spread {
+        cells.resize(tabs_width, Cell::blank_with_attrs(style.background.clone()));
+        let mut glyph = style.background.clone();
+        if let Some(colour) = style.close {
+            glyph.set_foreground(colour);
+        }
+        push_text(&mut cells, " ", &style.background);
+        push_text(&mut cells, SPREAD_GLYPH, &glyph);
+        hits.push(StripHit {
+            kind: StripHitKind::Spread,
+            x: tabs_width,
+            width: SPREAD_WIDTH,
+        });
     }
 
     cells.resize(width, Cell::blank_with_attrs(style.background.clone()));
@@ -357,6 +384,72 @@ mod test {
     }
 
     #[test]
+    fn a_stack_of_several_gets_the_spread_button_at_the_right_end() {
+        let st = style();
+        let s = layout_strip(
+            &[tab(1, "a", false, false), tab(2, "bb", true, false)],
+            true,
+            40,
+            &st,
+        );
+        let spread: Vec<_> = s
+            .hits
+            .iter()
+            .filter(|h| h.kind == StripHitKind::Spread)
+            .collect();
+        assert_eq!(spread.len(), 1);
+        assert_eq!((spread[0].x, spread[0].width), (38, 2));
+        assert_eq!(s.line.get_cell(38).unwrap().str(), " ");
+        assert_eq!(s.line.get_cell(39).unwrap().str(), SPREAD_GLYPH);
+        assert_eq!(s.line.len(), 40);
+        // The tabs keep clear of it.
+        assert!(s
+            .hits
+            .iter()
+            .filter(|h| h.kind != StripHitKind::Spread)
+            .all(|h| h.x + h.width <= 38));
+    }
+
+    #[test]
+    fn the_spread_button_takes_the_close_colour_when_given_one() {
+        let mut st = style();
+        st.close = Some(AnsiColor::Fuchsia.into());
+        let s = layout_strip(
+            &[tab(1, "a", true, false), tab(2, "b", false, false)],
+            true,
+            20,
+            &st,
+        );
+        let glyph = s.line.get_cell(19).unwrap();
+        assert_eq!(glyph.str(), SPREAD_GLYPH);
+        assert_eq!(glyph.attrs().foreground(), AnsiColor::Fuchsia.into());
+        assert_eq!(glyph.attrs().background(), st.background.background());
+    }
+
+    #[test]
+    fn no_spread_button_for_one_member_or_a_too_narrow_strip() {
+        let one = layout_strip(&[tab(1, "a", true, false)], true, 40, &style());
+        assert!(one.hits.iter().all(|h| h.kind != StripHitKind::Spread));
+        let narrow = layout_strip(
+            &[tab(1, "a", true, false), tab(2, "b", false, false)],
+            true,
+            SPREAD_WIDTH + MIN_TAB - 1,
+            &style(),
+        );
+        assert!(narrow.hits.iter().all(|h| h.kind != StripHitKind::Spread));
+        let just_wide_enough = layout_strip(
+            &[tab(1, "a", true, false), tab(2, "b", false, false)],
+            true,
+            SPREAD_WIDTH + MIN_TAB,
+            &style(),
+        );
+        assert!(just_wide_enough
+            .hits
+            .iter()
+            .any(|h| h.kind == StripHitKind::Spread));
+    }
+
+    #[test]
     fn strip_lays_out_tabs_with_close_buttons() {
         let s = layout_strip(
             &[tab(1, "a", false, false), tab(2, "bb", true, false)],
@@ -365,7 +458,11 @@ mod test {
             &style(),
         );
         assert_eq!(s.line.len(), 40);
-        assert_eq!(s.line.as_str().trim_end(), " a ×  bb ×");
+        // The spread button takes the last two cells.
+        assert_eq!(
+            s.line.as_str(),
+            format!("{:<39}{}", " a ×  bb ×", SPREAD_GLYPH)
+        );
         assert_eq!(
             s.hits,
             vec![
@@ -389,6 +486,11 @@ mod test {
                     x: 9,
                     width: 1
                 },
+                StripHit {
+                    kind: StripHitKind::Spread,
+                    x: 38,
+                    width: 2
+                },
             ]
         );
     }
@@ -403,7 +505,10 @@ mod test {
         );
         // Hidden unseen gets the marker; the visible one does not even
         // though it is flagged unseen.
-        assert_eq!(s.line.as_str().trim_end(), " • ab ×  cd ×");
+        assert_eq!(
+            s.line.as_str(),
+            format!("{:<39}{}", " • ab ×  cd ×", SPREAD_GLYPH)
+        );
     }
 
     #[test]
@@ -432,17 +537,21 @@ mod test {
     #[test]
     fn strip_truncates_wide_titles_by_cells() {
         let t = "中文中文中文";
+        // 22 cells for the tabs, and 2 for the spread button.
         let s = layout_strip(
             &[tab(1, t, false, false), tab(2, t, true, false)],
             true,
-            22,
+            24,
             &style(),
         );
-        assert_eq!(s.line.len(), 22);
+        assert_eq!(s.line.len(), 24);
         // Each tab is 11 cells: " " + 3 wide chars (6) + 1 pad + " × ".
         let expect_tab = " 中文中  × ";
         assert_eq!(unicode_column_width(expect_tab, None), 11);
-        assert_eq!(s.line.as_str(), format!("{expect_tab}{expect_tab}"));
+        assert_eq!(
+            s.line.as_str(),
+            format!("{expect_tab}{expect_tab} {SPREAD_GLYPH}")
+        );
         let all = cells(&s.line);
         // No wide cell may straddle a tab boundary or be cut: every
         // width-2 cell is followed by a skipped column.
@@ -498,14 +607,17 @@ mod test {
             .collect();
         let s = layout_strip(&tabs, true, 30, &style());
         assert_eq!(s.line.len(), 30);
+        // The spread button takes the last two cells, so the tabs have 28
+        // and the right marker sits just before the button.
         assert_eq!(s.line.get_cell(0).unwrap().str(), "‹");
-        assert_eq!(s.line.get_cell(29).unwrap().str(), "›");
+        assert_eq!(s.line.get_cell(27).unwrap().str(), "›");
         assert_eq!(s.line.get_cell(0).unwrap().attrs(), &style().hidden);
-        assert_eq!(s.line.get_cell(29).unwrap().attrs(), &style().hidden);
-        // 30 cells hold 3 tabs of MIN_TAB = 8. The window starts
+        assert_eq!(s.line.get_cell(27).unwrap().attrs(), &style().hidden);
+        assert_eq!(s.line.get_cell(29).unwrap().str(), SPREAD_GLYPH);
+        // 28 cells hold 3 tabs of MIN_TAB = 8. The window starts
         // (3 - 1) / 2 = 1 tab before the visible tab 6, so tab 6 is the
         // middle one, drawn with its own title.
-        assert_eq!(s.line.as_str(), "‹t5   ×  t6   ×  t7   ×      ›");
+        assert_eq!(s.line.as_str(), "‹t5   ×  t6   ×  t7   ×    › ◫");
         let tab_hits: Vec<_> = s
             .hits
             .iter()
