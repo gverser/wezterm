@@ -423,6 +423,20 @@ impl Pane for LocalPane {
     }
 
     fn resize(&self, size: TerminalSize) -> Result<(), Error> {
+        // A client that applies a layout from the server sends the sizes in it
+        // straight back, before the pane's own output has told it the new
+        // size, so every layout change was followed by a second resize to the
+        // size the terminal already had. Each one has the pty and the
+        // terminal redo their work and the shell redraw for nothing.
+        if self.terminal.lock().get_size() == size {
+            log::debug!(
+                "pane {} pty resize to {}x{} skipped: already that size",
+                self.pane_id,
+                size.cols,
+                size.rows
+            );
+            return Ok(());
+        }
         // One line per pty resize, so that how often a layout change resizes
         // each terminal can be counted from a log.
         log::debug!(
