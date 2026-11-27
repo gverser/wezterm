@@ -295,6 +295,11 @@ As features stabilize some brief notes about them will accumulate here.
   touched twice to the same size, once for the change and once more when the
   GUI applied it; the second one is now skipped, so the shell is no longer
   made to redraw for nothing.
+* Connected to a mux server, moving a pane with
+  `wezterm cli split-pane --move-pane-id` left every GUI showing the old
+  layout until something else made it fetch the layout again; a tab strip,
+  for one, could stay missing. A layout that changes without any output is
+  now also repainted at once.
 * ssh: a connection whose server stopped answering while TCP stayed up (a
   hung server, or one behind a proxy that keeps the local end open) was never
   noticed, and a request made to it (a new tab, a directory listing) waited

@@ -1,0 +1,37 @@
+Move a whole tab: into another window, a new window, beside a pane, or into the
+stack of a pane.
+Outputs the id of the window the tab ends up in
+
+Usage: wezterm cli move-tab [OPTIONS] <--window-id <WINDOW_ID>|--new-window|--split-of <SPLIT_OF>|--stack-of <STACK_OF>>
+
+Options:
+      --tab-id <TAB_ID>        The tab to move. The default is the tab of the
+                               current pane, based on the environment variable
+                               WEZTERM_PANE
+      --window-id <WINDOW_ID>  Move the tab into this window, at --index among
+                               its tabs (the end if omitted). It becomes the
+                               window's active tab
+      --new-window             Move the tab into a new window, in --workspace if
+                               given
+      --split-of <SPLIT_OF>    Put the tab's panes beside this pane, of another
+                               tab, on the side that --left, --right, --top or
+                               --bottom names (the right if none does), taking
+                               --percent or --cells of its space (half if
+                               neither)
+      --stack-of <STACK_OF>    Add the tab's panes to the stack that holds this
+                               pane, of another tab, at --index among its
+                               members (the end if omitted). That tab needs a
+                               pane tab bar; see enable_pane_tab_bar
+      --index <INDEX>          With --window-id or --stack-of: the position to
+                               move to
+      --workspace <WORKSPACE>  With --new-window: the workspace of the new
+                               window
+      --left                   With --split-of: put the panes on its left
+      --right                  With --split-of: put the panes on its right
+      --top                    With --split-of: put the panes above it
+      --bottom                 With --split-of: put the panes below it
+      --cells <CELLS>          With --split-of: the number of cells the panes
+                               take
+      --percent <PERCENT>      With --split-of: the share of the space the panes
+                               take, in percent
+  -h, --help                   Print help

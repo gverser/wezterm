@@ -44,6 +44,7 @@ for cmd in \
     list \
     list-clients \
     move-pane-to-new-tab \
+    move-tab \
     rename-workspace \
     send-text \
     set-tab-title \
