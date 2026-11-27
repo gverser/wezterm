@@ -282,6 +282,20 @@ As features stabilize some brief notes about them will accumulate here.
   `CTRL-u` to kill back to the start of the line. Thanks to @bew! #8013
 
 #### Fixed
+* Windows: while a pane was producing output, the GUI spent most of its CPU
+  spinning on `WM_PAINT` between frames: a paint request that arrived within
+  `max_fps` of the previous frame was put off without validating the window,
+  so Windows kept sending it. With one pane printing a steady stream of
+  lines, the GUI now uses less than half the CPU it did.
+* Windows: output was shown up to 15ms later than intended, typed characters
+  included: the 3ms that `mux_output_parser_coalesce_delay_ms` waits for more
+  output was rounded up to the system timer tick. It is now kept to about the
+  configured time.
+* A portable install reloaded its configuration, in every running wezterm
+  process, whenever wezterm wrote to its own data directory next to
+  `wezterm.lua`: on starting any process, and when saving the session tree.
+  Changes inside wezterm's own data, runtime and cache directories no longer
+  reload it, unless that file is itself being watched.
 * Connected to a mux server, an idle pane could keep the GUI busy, fetching
   the same lines again on every frame. Updates for it that arrived while the
   GUI was still attaching were dropped, and an update that had to wait for

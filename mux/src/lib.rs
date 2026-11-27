@@ -188,6 +188,35 @@ fn send_actions_to_mux(pane: &Weak<dyn Pane>, dead: &Arc<AtomicBool>, actions: V
     histogram!("send_actions_to_mux.rate").record(1.);
 }
 
+/// Waits up to `delay` for `pfd` to become readable.
+///
+/// On Windows a poll timeout is rounded up to the system timer tick, about
+/// 15.6ms, so the 3ms that output coalescing asks for became 15ms. Every
+/// chunk of output that no more output followed sat that long before it was
+/// shown -- an echoed keystroke among them; measured on 2026-11-27, read to
+/// handover took 14-15ms. There, poll without waiting and sleep in short
+/// steps instead: std's sleep uses a high-resolution timer.
+#[cfg(windows)]
+fn wait_readable(pfd: &mut [pollfd], delay: Duration) -> bool {
+    const STEP: Duration = Duration::from_micros(500);
+    let deadline = Instant::now() + delay;
+    loop {
+        if let Ok(1) = poll(pfd, Some(Duration::ZERO)) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep((deadline - now).min(STEP));
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_readable(pfd: &mut [pollfd], delay: Duration) -> bool {
+    matches!(poll(pfd, Some(delay)), Ok(1))
+}
+
 /// This is the parsing loop for the given pane.
 /// It reads all data sent to `rx` (from pane PTY) and handles all terminal events for this pane.
 fn parse_buffered_data(pane: Weak<dyn Pane>, dead: &Arc<AtomicBool>, mut rx: FileDescriptor) {
@@ -259,13 +288,13 @@ fn parse_buffered_data(pane: Weak<dyn Pane>, dead: &Arc<AtomicBool>, mut rx: Fil
                             }
                             Some(target) => target.checked_duration_since(Instant::now()),
                         };
-                        if poll_delay.is_some() {
+                        if let Some(poll_delay) = poll_delay {
                             let mut pfd = [pollfd {
                                 fd: rx.as_socket_descriptor(),
                                 events: POLLIN,
                                 revents: 0,
                             }];
-                            if let Ok(1) = poll(&mut pfd, poll_delay) {
+                            if wait_readable(&mut pfd, poll_delay) {
                                 // We can read now without blocking, so accumulate
                                 // more data into actions
                                 continue;
@@ -2171,5 +2200,45 @@ mod same_domain_test {
         assert!(err
             .to_string()
             .contains("pane 1 is in domain 7 and pane 2 in domain 8"));
+    }
+}
+
+#[cfg(test)]
+mod wait_readable_test {
+    use super::*;
+    use std::io::Write;
+
+    fn readable(fd: &FileDescriptor) -> [pollfd; 1] {
+        [pollfd {
+            fd: fd.as_socket_descriptor(),
+            events: POLLIN,
+            revents: 0,
+        }]
+    }
+
+    #[test]
+    fn waits_out_the_delay_when_nothing_comes() {
+        let (_tx, rx) = socketpair().unwrap();
+        let start = Instant::now();
+        assert!(!wait_readable(&mut readable(&rx), Duration::from_millis(5)));
+        assert!(start.elapsed() >= Duration::from_millis(5));
+    }
+
+    #[test]
+    fn returns_at_once_when_data_is_there_or_arrives() {
+        let (mut tx, rx) = socketpair().unwrap();
+        tx.write_all(b"x").unwrap();
+        assert!(wait_readable(&mut readable(&rx), Duration::from_secs(10)));
+
+        let (mut tx, rx) = socketpair().unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2));
+            tx.write_all(b"x").unwrap();
+            tx
+        });
+        let start = Instant::now();
+        assert!(wait_readable(&mut readable(&rx), Duration::from_secs(10)));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        drop(writer.join());
     }
 }
