@@ -1631,6 +1631,13 @@ unsafe fn wm_paint(hwnd: HWND, _msg: UINT, _wparam: WPARAM, _lparam: LPARAM) -> 
 
     if inner.paint_throttled {
         inner.invalidated = true;
+        // Windows keeps sending WM_PAINT for as long as the window has an
+        // invalid region, and returning without validating it left one: the
+        // message loop then spun on WM_PAINT until the throttle ran out. With
+        // a pane printing a line every 50ms, that was most of the GUI
+        // thread's CPU (79699 WM_PAINTs in 10 seconds, for 296 frames).
+        // The throttle timer invalidates the window again when it expires.
+        ValidateRect(hwnd, null());
         return Some(0);
     }
 
