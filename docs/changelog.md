@@ -288,6 +288,9 @@ As features stabilize some brief notes about them will accumulate here.
   the GUI to learn of a new pane could arrive after a newer one and undo it.
   Updates that arrive during attach are now kept until it is done, and a late
   one that a newer update has overtaken is dropped.
+* The mux server stopped acting on configuration reloads as soon as it had
+  started: it read the new file, but did nothing with it, such as making
+  newly configured ssh domains available. It now acts on every reload.
 * Every change of layout made through a mux server resized each terminal it
   touched twice to the same size, once for the change and once more when the
   GUI applied it; the second one is now skipped, so the shell is no longer

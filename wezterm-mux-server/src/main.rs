@@ -293,7 +293,7 @@ async fn async_run(cmd: Option<CommandBuilder>) -> anyhow::Result<()> {
     let config = config::configuration();
 
     update_mux_domains_for_server(&config)?;
-    let _config_subscription = config::subscribe_to_config_reload(move || {
+    let config_subscription = config::subscribe_to_config_reload(move || {
         promise::spawn::spawn_into_main_thread(async move {
             if let Err(err) = update_mux_domains_for_server(&config::configuration()) {
                 log::error!("Error updating mux domains: {:#}", err);
@@ -303,6 +303,10 @@ async fn async_run(cmd: Option<CommandBuilder>) -> anyhow::Result<()> {
         .detach();
         true
     });
+    // This function returns once the server is up, and dropping the
+    // subscription unsubscribes it: reloads would then go unanswered for the
+    // rest of the server's life. The server runs until the process exits.
+    std::mem::forget(config_subscription);
 
     let domain = mux.default_domain();
 
