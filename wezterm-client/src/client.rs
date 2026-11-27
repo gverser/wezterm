@@ -10,7 +10,7 @@ use futures::FutureExt;
 use mux::client::ClientId;
 use mux::connui::ConnectionUI;
 use mux::domain::DomainId;
-use mux::pane::PaneId;
+use mux::pane::{Pane, PaneId};
 use mux::ssh::ssh_connect_with_ui;
 use mux::Mux;
 use openssl::ssl::{SslConnector, SslFiletype, SslMethod};
@@ -32,6 +32,7 @@ use std::os::windows::io::{AsRawSocket, AsSocket, BorrowedSocket, RawSocket};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
+use termwiz::surface::SequenceNo;
 use thiserror::Error;
 use wezterm_uds::UnixStream;
 
@@ -113,9 +114,17 @@ macro_rules! rpc {
     };
 }
 
-fn process_unilateral_inner(pane_id: PaneId, local_domain_id: DomainId, decoded: DecodedPdu) {
+/// Routes a push for a pane to its local pane. `delayed` says the push was
+/// held back on its way, until the domain was attached; one that has to wait
+/// for a resync is marked delayed in here. See `is_overtaken`.
+pub(crate) fn process_unilateral_inner(
+    pane_id: PaneId,
+    local_domain_id: DomainId,
+    decoded: DecodedPdu,
+    delayed: bool,
+) {
     promise::spawn::spawn(async move {
-        process_unilateral_inner_async(pane_id, local_domain_id, decoded).await?;
+        process_unilateral_inner_async(pane_id, local_domain_id, decoded, delayed).await?;
         Ok::<(), anyhow::Error>(())
     })
     .detach();
@@ -125,6 +134,7 @@ async fn process_unilateral_inner_async(
     pane_id: PaneId,
     local_domain_id: DomainId,
     decoded: DecodedPdu,
+    mut delayed: bool,
 ) -> anyhow::Result<()> {
     let mux = match Mux::try_get() {
         Some(mux) => mux,
@@ -141,6 +151,13 @@ async fn process_unilateral_inner_async(
         .downcast_ref::<ClientDomain>()
         .ok_or_else(|| anyhow!("domain {} is not a ClientDomain instance", local_domain_id))?;
 
+    // Still attaching: there is no pane list yet to route it by, and a
+    // resync would have nothing to fetch it with. finish_attach hands it back.
+    let decoded = match client_domain.keep_early_push(pane_id, decoded) {
+        Some(decoded) => decoded,
+        None => return Ok(()),
+    };
+
     // If we get a push for a pane that we don't yet know about,
     // it means that some other client has manipulated the mux
     // topology; we need to re-sync.
@@ -149,6 +166,7 @@ async fn process_unilateral_inner_async(
         None => {
             log::debug!("got {decoded:?}, pane not found locally, resync");
             client_domain.resync().await?;
+            delayed = true;
             client_domain
                 .remote_to_local_pane_id(pane_id)
                 .ok_or_else(|| {
@@ -162,6 +180,7 @@ async fn process_unilateral_inner_async(
         None => {
             log::debug!("got {decoded:?}, but local pane {local_pane_id} no longer exists; resync");
             client_domain.resync().await?;
+            delayed = true;
 
             let local_pane_id =
                 client_domain
@@ -188,7 +207,34 @@ async fn process_unilateral_inner_async(
             decoded.pdu
         )
     })?;
+    if let Pdu::GetPaneRenderChangesResponse(delta) = &decoded.pdu {
+        let current = client_pane.get_current_seqno();
+        if is_overtaken(delayed, delta.seqno, current) {
+            log::debug!(
+                "dropping a delayed push for pane {}: seqno {} is behind {}",
+                local_pane_id,
+                delta.seqno,
+                current
+            );
+            return Ok(());
+        }
+    }
     client_pane.process_unilateral(decoded.pdu).await
+}
+
+/// Whether a delayed push of a pane's changes, tagged `incoming`, has been
+/// overtaken by a later push already applied, which left the pane at
+/// `current`.
+///
+/// A push that waits for a resync can be passed by later pushes for the
+/// same pane once another sync has made the pane known. Applied late, it
+/// would take the pane's seqno back (5 to 2, seen on 2026-11-27): the lines
+/// fetched since then all look newer than that, so they are fetched again on
+/// every frame, and with the terminal idle nothing comes to end it. Pushes
+/// that were not held back arrive in order and are always taken: a server
+/// that restarted behind a reconnect starts its seqnos low again.
+fn is_overtaken(delayed: bool, incoming: SequenceNo, current: SequenceNo) -> bool {
+    delayed && incoming < current
 }
 
 fn process_unilateral(
@@ -356,7 +402,7 @@ fn process_unilateral(
 
     if let Some(pane_id) = decoded.pdu.pane_id() {
         promise::spawn::spawn_into_main_thread(async move {
-            process_unilateral_inner(pane_id, local_domain_id, decoded)
+            process_unilateral_inner(pane_id, local_domain_id, decoded, false)
         })
         .detach();
     } else {
@@ -1431,4 +1477,21 @@ impl Client {
         GetPaneDirectionResponse
     );
     rpc!(adjust_pane_size, AdjustPaneSize, UnitResponse);
+}
+
+#[cfg(test)]
+mod test {
+    use super::is_overtaken;
+
+    #[test]
+    fn only_a_delayed_push_can_be_overtaken() {
+        // Seen on 2026-11-27: applied 0 -> 4 and 4 -> 5, then a push that had
+        // waited for a resync came in with 2.
+        assert!(is_overtaken(true, 2, 5));
+        // The same seqno again (a cursor move, say) is still news.
+        assert!(!is_overtaken(true, 5, 5));
+        assert!(!is_overtaken(true, 6, 5));
+        // In order, a lower seqno is a server that started over.
+        assert!(!is_overtaken(false, 2, 5));
+    }
 }

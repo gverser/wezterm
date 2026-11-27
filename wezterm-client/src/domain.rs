@@ -2,7 +2,7 @@ use crate::client::Client;
 use crate::pane::ClientPane;
 use anyhow::{anyhow, bail};
 use async_trait::async_trait;
-use codec::{ListPanesResponse, MoveTab, SpawnV2, SplitPane};
+use codec::{DecodedPdu, ListPanesResponse, MoveTab, SpawnV2, SplitPane};
 use config::keyassignment::SpawnTabDomain;
 use config::{SshDomain, TlsDomainClient, UnixDomain};
 use mux::connui::{ConnectionUI, ConnectionUIParams};
@@ -29,6 +29,62 @@ pub struct ClientInner {
     remote_to_local_pane: Mutex<HashMap<PaneId, PaneId>>,
     pub focused_remote_pane_id: Mutex<Option<PaneId>>,
     resync: Mutex<ResyncState>,
+}
+
+/// The client a domain is attached through, and the pushes for panes that
+/// came in before it was.
+///
+/// The server pushes a pane's changes to a client as soon as it connects,
+/// while the client is still fetching the pane list it would route them by.
+/// A push dropped then is lost for good: the server counts it as delivered
+/// and sends nothing more until the pane changes again, which for an idle
+/// terminal is never. The pane was left at seqno 0, so every line it fetched
+/// looked newer than that and was fetched again on every frame, keeping a
+/// core busy for as long as the terminal stayed idle.
+///
+/// Both live under one lock, so a push is either kept here or routed after
+/// the client is set; never neither.
+struct Attachment<T> {
+    client: Option<T>,
+    early: Vec<(PaneId, DecodedPdu)>,
+}
+
+impl<T> Default for Attachment<T> {
+    fn default() -> Self {
+        Self {
+            client: None,
+            early: vec![],
+        }
+    }
+}
+
+impl<T: Clone> Attachment<T> {
+    fn client(&self) -> Option<T> {
+        self.client.clone()
+    }
+
+    /// Keeps a push that came in with no client to route it by; gives it
+    /// back if there is one.
+    fn keep_early(&mut self, pane_id: PaneId, decoded: DecodedPdu) -> Option<DecodedPdu> {
+        if self.client.is_some() {
+            return Some(decoded);
+        }
+        self.early.push((pane_id, decoded));
+        None
+    }
+
+    /// Sets the client and hands over the pushes kept until now, oldest
+    /// first.
+    fn attach(&mut self, client: T) -> Vec<(PaneId, DecodedPdu)> {
+        self.client = Some(client);
+        std::mem::take(&mut self.early)
+    }
+
+    /// Drops the client, and any push still kept from its connection.
+    fn detach(&mut self) {
+        self.client = None;
+        self.early.clear();
+    }
 }
 
 /// Bookkeeping for `ClientInner::request_resync`.
@@ -344,7 +400,7 @@ impl ClientInner {
 pub struct ClientDomain {
     config: ClientDomainConfig,
     label: String,
-    inner: Mutex<Option<Arc<ClientInner>>>,
+    inner: Mutex<Attachment<Arc<ClientInner>>>,
     local_domain_id: DomainId,
 }
 
@@ -536,13 +592,13 @@ impl ClientDomain {
         Self {
             config,
             label,
-            inner: Mutex::new(None),
+            inner: Mutex::new(Attachment::default()),
             local_domain_id,
         }
     }
 
     fn inner(&self) -> Option<Arc<ClientInner>> {
-        self.inner.lock().unwrap().as_ref().map(Arc::clone)
+        self.inner.lock().unwrap().client()
     }
 
     pub fn connect_automatically(&self) -> bool {
@@ -551,9 +607,19 @@ impl ClientDomain {
 
     pub fn perform_detach(&self) {
         log::info!("detached domain {}", self.local_domain_id);
-        self.inner.lock().unwrap().take();
+        self.inner.lock().unwrap().detach();
         let mux = Mux::get();
         mux.domain_was_detached(self.local_domain_id);
+    }
+
+    /// Keeps a push for a pane that came in before the domain was attached,
+    /// to be handled once it is; gives it back if the domain is attached.
+    pub(crate) fn keep_early_push(
+        &self,
+        pane_id: PaneId,
+        decoded: DecodedPdu,
+    ) -> Option<DecodedPdu> {
+        self.inner.lock().unwrap().keep_early(pane_id, decoded)
     }
 
     pub fn remote_to_local_pane_id(&self, remote_pane_id: TabId) -> Option<TabId> {
@@ -973,9 +1039,15 @@ impl ClientDomain {
             threshold,
             overlay_lag_indicator,
         ));
-        *domain.inner.lock().unwrap() = Some(Arc::clone(&inner));
+        let early = domain.inner.lock().unwrap().attach(Arc::clone(&inner));
 
         Self::process_pane_list(inner, panes, primary_window_id)?;
+
+        // Only now is there a pane list to route them by. They count as
+        // delayed: a later push for the same pane may get there first.
+        for (pane_id, decoded) in early {
+            crate::client::process_unilateral_inner(pane_id, domain_id, decoded, true);
+        }
 
         Ok(())
     }
@@ -1559,7 +1631,7 @@ impl Domain for ClientDomain {
     }
 
     fn state(&self) -> DomainState {
-        if self.inner.lock().unwrap().is_some() {
+        if self.inner().is_some() {
             DomainState::Attached
         } else {
             DomainState::Detached
@@ -1631,6 +1703,45 @@ mod test {
         assert_eq!(focus_cache_after_resync(Some(1), &[1]), Some(1));
         assert_eq!(focus_cache_after_resync(Some(1), &[4, 1]), Some(1));
         assert_eq!(focus_cache_after_resync(None, &[1]), None);
+    }
+
+    fn push(pane_id: PaneId) -> DecodedPdu {
+        DecodedPdu {
+            serial: 0,
+            pdu: codec::Pdu::LivenessResponse(codec::LivenessResponse {
+                pane_id,
+                is_alive: true,
+            }),
+        }
+    }
+
+    fn kept(pushes: Vec<(PaneId, DecodedPdu)>) -> Vec<PaneId> {
+        pushes.into_iter().map(|(pane_id, _)| pane_id).collect()
+    }
+
+    #[test]
+    fn pushes_before_attaching_are_kept_for_the_attach() {
+        let mut attachment = Attachment::<u32>::default();
+        assert!(attachment.keep_early(0, push(0)).is_none());
+        assert!(attachment.keep_early(1, push(1)).is_none());
+        assert!(attachment.keep_early(0, push(0)).is_none());
+
+        // Handed over oldest first, once.
+        assert_eq!(kept(attachment.attach(7)), vec![0, 1, 0]);
+        assert_eq!(attachment.client(), Some(7));
+
+        // Attached, a push is given back to be routed at once.
+        assert!(attachment.keep_early(2, push(2)).is_some());
+        assert!(attachment.early.is_empty());
+    }
+
+    #[test]
+    fn detaching_forgets_the_kept_pushes() {
+        let mut attachment = Attachment::<u32>::default();
+        assert!(attachment.keep_early(0, push(0)).is_none());
+        attachment.detach();
+        assert_eq!(attachment.client(), None);
+        assert!(kept(attachment.attach(7)).is_empty());
     }
 
     #[test]

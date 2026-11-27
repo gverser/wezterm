@@ -282,6 +282,12 @@ As features stabilize some brief notes about them will accumulate here.
   `CTRL-u` to kill back to the start of the line. Thanks to @bew! #8013
 
 #### Fixed
+* Connected to a mux server, an idle pane could keep the GUI busy, fetching
+  the same lines again on every frame. Updates for it that arrived while the
+  GUI was still attaching were dropped, and an update that had to wait for
+  the GUI to learn of a new pane could arrive after a newer one and undo it.
+  Updates that arrive during attach are now kept until it is done, and a late
+  one that a newer update has overtaken is dropped.
 * ssh: a connection whose server stopped answering while TCP stayed up (a
   hung server, or one behind a proxy that keeps the local end open) was never
   noticed, and a request made to it (a new tab, a directory listing) waited
