@@ -451,6 +451,55 @@ pub fn overridden_config(overrides: &wezterm_dynamic::Value) -> Result<ConfigHan
     CONFIG.overridden(overrides)
 }
 
+/// Whether a change the config watcher reported can matter to the config.
+///
+/// The watcher covers the config file's whole directory, so that editing a
+/// module next to the config reloads it too. A portable install keeps its
+/// data dir in that same directory, and wezterm writes there itself: each
+/// process probes it on startup, and the session tree is saved in it. Every
+/// one of those writes made every running wezterm process -- GUI and mux
+/// server alike -- load its config again: four times within a second of
+/// starting one, and once more for each `wezterm` cli run from a pane.
+///
+/// So a change inside wezterm's own data, runtime or cache dir does not
+/// count, unless that very path is being watched (a config file kept there,
+/// or one named with `add_to_config_reload_watch_list`).
+fn is_config_change(path: &Path, own_dirs: &[&PathBuf], watched: &[PathBuf]) -> bool {
+    if watched.iter().any(|w| same_path(w, path)) {
+        return true;
+    }
+    !own_dirs.iter().any(|dir| is_within(path, dir))
+}
+
+/// A path as the config watcher compares it: without the `\\?\` prefix
+/// notify may add, and on Windows, where case does not tell paths apart,
+/// with one kind of separator and in lower case.
+fn path_key(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    if cfg!(windows) {
+        text.replace('/', "\\").to_lowercase()
+    } else {
+        text.to_string()
+    }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    path_key(a) == path_key(b)
+}
+
+/// Whether `path` is `dir` or anything below it.
+fn is_within(path: &Path, dir: &Path) -> bool {
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    let path = path_key(path);
+    let dir = path_key(dir);
+    let dir = dir.trim_end_matches(sep);
+    path == dir
+        || path
+            .strip_prefix(dir)
+            .map_or(false, |rest| rest.starts_with(sep))
+}
+
 pub fn reload() {
     CONFIG.reload();
 }
@@ -476,6 +525,9 @@ struct ConfigInner {
     warnings: Vec<String>,
     generation: usize,
     watcher: Option<notify::RecommendedWatcher>,
+    /// Every path handed to the watcher, for telling a change to a watched
+    /// file from one to wezterm's own files; see `is_config_change`.
+    watched: Arc<Mutex<Vec<PathBuf>>>,
     subscribers: HashMap<usize, Box<dyn Fn() -> bool + Send>>,
 }
 
@@ -487,6 +539,7 @@ impl ConfigInner {
             warnings: vec![],
             generation: 0,
             watcher: None,
+            watched: Arc::new(Mutex::new(vec![])),
             subscribers: HashMap::new(),
         }
     }
@@ -514,7 +567,7 @@ impl ConfigInner {
             let (tx, rx) = std::sync::mpsc::channel();
             const DELAY: Duration = Duration::from_millis(200);
             let watcher = notify::recommended_watcher(tx).unwrap();
-            let path = path.clone();
+            let watched = Arc::clone(&self.watched);
 
             std::thread::spawn(move || {
                 // block until we get an event
@@ -543,7 +596,19 @@ impl ConfigInner {
                                 }
                                 paths.sort();
                                 paths.dedup();
-                                log::debug!("paths {:?} changed, reload config", path);
+                                let own_dirs = [&*DATA_DIR, &*RUNTIME_DIR, &*CACHE_DIR];
+                                let watched = watched.lock().unwrap().clone();
+                                let (relevant, own): (Vec<_>, Vec<_>) = paths
+                                    .into_iter()
+                                    .partition(|path| is_config_change(path, &own_dirs, &watched));
+                                if relevant.is_empty() {
+                                    log::debug!(
+                                        "only wezterm's own files changed ({:?}); not reloading",
+                                        own
+                                    );
+                                    continue;
+                                }
+                                log::debug!("paths {:?} changed, reload config", relevant);
                                 reload();
                             }
                         }
@@ -554,6 +619,12 @@ impl ConfigInner {
                 }
             });
             self.watcher.replace(watcher);
+        }
+        {
+            let mut watched = self.watched.lock().unwrap();
+            if !watched.contains(&path) {
+                watched.push(path.clone());
+            }
         }
         if let Some(watcher) = self.watcher.as_mut() {
             use notify::Watcher;
@@ -844,4 +915,85 @@ fn default_one_point_oh() -> f32 {
 
 fn default_true() -> bool {
     true
+}
+
+#[cfg(test)]
+mod watch_test {
+    use super::*;
+
+    fn p(path: &str) -> PathBuf {
+        PathBuf::from(path)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn own_files_next_to_a_portable_config_do_not_reload_it() {
+        let data = p(r"D:\wezTerm\WezTerm-dev\data");
+        let runtime = p(r"C:\Users\u\.local\share\wezterm");
+        let own = [&data, &runtime];
+        let watched = vec![
+            p(r"D:\wezTerm\WezTerm-dev"),
+            p(r"D:\wezTerm\WezTerm-dev\wezterm.lua"),
+        ];
+        // The data dir itself (its contents changed), a file in it, and the
+        // startup probe as notify may spell it.
+        assert!(!is_config_change(&data, &own, &watched));
+        assert!(!is_config_change(
+            &p(r"D:\wezTerm\WezTerm-dev\data\sessions.json"),
+            &own,
+            &watched
+        ));
+        assert!(!is_config_change(
+            &p(r"\\?\d:\WEZTERM\WezTerm-dev\Data\.write-probe-123"),
+            &own,
+            &watched
+        ));
+        // The config, a module next to it, and a sibling whose name only
+        // starts like the data dir's.
+        assert!(is_config_change(
+            &p(r"D:\wezTerm\WezTerm-dev\wezterm.lua"),
+            &own,
+            &watched
+        ));
+        assert!(is_config_change(
+            &p(r"D:\wezTerm\WezTerm-dev\keys.lua"),
+            &own,
+            &watched
+        ));
+        assert!(is_config_change(
+            &p(r"D:\wezTerm\WezTerm-dev\database.lua"),
+            &own,
+            &watched
+        ));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_watched_file_counts_even_inside_an_own_dir() {
+        let data = p("/home/u/.local/share/wezterm");
+        let own = [&data];
+        let config = p("/home/u/.local/share/wezterm/wezterm.lua");
+        let watched = vec![p("/home/u/.local/share/wezterm"), config.clone()];
+        assert!(is_config_change(&config, &own, &watched));
+        assert!(!is_config_change(
+            &p("/home/u/.local/share/wezterm/sessions.json"),
+            &own,
+            &watched
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_watched_file_counts_even_inside_an_own_dir() {
+        let data = p(r"C:\Users\u\.local\share\wezterm");
+        let own = [&data];
+        let config = p(r"C:\Users\u\.local\share\wezterm\wezterm.lua");
+        let watched = vec![p(r"C:\Users\u\.local\share\wezterm"), config.clone()];
+        assert!(is_config_change(&config, &own, &watched));
+        assert!(!is_config_change(
+            &p(r"C:\Users\u\.local\share\wezterm\sessions.json"),
+            &own,
+            &watched
+        ));
+    }
 }
