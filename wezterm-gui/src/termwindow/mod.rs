@@ -205,6 +205,14 @@ pub enum UIItemType {
     /// clicks in the empty area below the tree.
     SidebarBackground,
     SidebarNode(crate::sessions::NodeId),
+    /// The arrow on a session row that lists its tabs under it, or folds
+    /// them away.
+    SidebarSessionToggle(crate::sessions::NodeId),
+    /// A tab listed under an open session: a click goes to it.
+    SidebarTab {
+        session: crate::sessions::NodeId,
+        tab_id: mux::tab::TabId,
+    },
     SidebarSearch,
     /// The text of a sidebar field -- the search box, a name being edited,
     /// the file page's path bar -- drawn on top of the field: a press puts
@@ -1619,6 +1627,11 @@ impl TermWindow {
                 // store or any sidebar state. Deliberately selective: PaneOutput
                 // fires continuously while a terminal is producing output, and
                 // rebuilding the sidebar on each one would undo the render cache.
+                //
+                // A repaint too, not just a dropped cache: a tab closing in
+                // another workspace repaints nothing here by itself, and the
+                // stale count -- and the tab listed under its session -- would
+                // stay up until something else happened to.
                 if matches!(
                     n,
                     MuxNotification::TabAddedToWindow { .. }
@@ -1628,7 +1641,25 @@ impl TermWindow {
                         | MuxNotification::WindowWorkspaceChanged(_)
                         | MuxNotification::ActiveWorkspaceChanged(_)
                 ) {
-                    self.invalidate_sidebar_cache();
+                    self.invalidate_sidebar();
+                }
+
+                // Whether a tab is working shows in its title or a progress
+                // report, and these reach every window whichever pane they
+                // are for -- the sidebar lists tabs of other workspaces too.
+                match &n {
+                    MuxNotification::Alert {
+                        pane_id,
+                        alert:
+                            Alert::WindowTitleChanged(_)
+                            | Alert::IconTitleChanged(_)
+                            | Alert::TabTitleChanged(_)
+                            | Alert::Progress(_),
+                    } => self.sidebar_note_pane_activity(*pane_id),
+                    MuxNotification::PaneRemoved(pane_id) => {
+                        self.sidebar.pane_marks.remove(pane_id);
+                    }
+                    _ => {}
                 }
 
                 match n {

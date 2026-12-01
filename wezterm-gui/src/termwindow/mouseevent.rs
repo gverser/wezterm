@@ -48,6 +48,8 @@ impl super::TermWindow {
             | UIItemType::Split(_)
             | UIItemType::SidebarBackground
             | UIItemType::SidebarNode(_)
+            | UIItemType::SidebarSessionToggle(_)
+            | UIItemType::SidebarTab { .. }
             | UIItemType::SidebarSearch
             | UIItemType::SidebarFieldText(_)
             | UIItemType::SidebarResizeHandle
@@ -81,6 +83,8 @@ impl super::TermWindow {
             | UIItemType::Split(_)
             | UIItemType::SidebarBackground
             | UIItemType::SidebarNode(_)
+            | UIItemType::SidebarSessionToggle(_)
+            | UIItemType::SidebarTab { .. }
             | UIItemType::SidebarSearch
             | UIItemType::SidebarFieldText(_)
             | UIItemType::SidebarResizeHandle
@@ -556,6 +560,8 @@ impl super::TermWindow {
             }
             UIItemType::SidebarBackground
             | UIItemType::SidebarNode(_)
+            | UIItemType::SidebarSessionToggle(_)
+            | UIItemType::SidebarTab { .. }
             | UIItemType::SidebarSearch
             | UIItemType::SidebarFieldText(_)
             | UIItemType::SidebarResizeHandle

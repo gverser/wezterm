@@ -9,6 +9,9 @@
 
 use crate::sessions::ssh::{ssh_domain_name, with_ssh_hosts};
 use crate::sessions::store::with_store;
+use crate::sessions::tabs::{
+    pane_activity, session_of_workspace, session_tabs, tree_lines, Activity, SessionTab,
+};
 use crate::sessions::{
     clamp_scroll, clamp_width, drop_placement, forms, rail_click, NodeId, NodeKind, Placement,
     SessionNode, SessionSpawn, SidebarPage,
@@ -20,6 +23,8 @@ use crate::termwindow::{UIItem, UIItemType};
 use ::window::{MouseEvent, MouseEventKind as WMEK, MousePress, WindowOps};
 use config::keyassignment::{KeyAssignment, SpawnCommand, SpawnTabDomain};
 use config::{DimensionContext, TermConfig};
+use mux::pane::PaneId;
+use mux::tab::TabId;
 use mux::Mux;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -316,7 +321,20 @@ pub struct SidebarState {
     /// Nodes whose most recent launch failed, so they can be drawn differently
     /// rather than appearing to do nothing when clicked.
     pub failed: HashSet<NodeId>,
+
+    /// Sessions whose tabs are listed under them. Only for as long as the
+    /// window is open: what is worth a look changes with what is running.
+    pub open_sessions: HashSet<NodeId>,
+
+    /// What the sidebar last saw of each pane in a session; see
+    /// `sidebar_note_pane_activity`.
+    pub pane_marks: HashMap<PaneId, PaneMark>,
 }
+
+/// What the sidebar shows of a pane: whether it is working, and its title if
+/// its session is open. The title is without Claude Code's spinner, which
+/// turns about once a second and does not change what is drawn.
+pub type PaneMark = (Activity, Option<String>);
 
 impl Default for SidebarState {
     fn default() -> Self {
@@ -337,6 +355,8 @@ impl Default for SidebarState {
             menu: None,
             pending_open: None,
             failed: HashSet::new(),
+            open_sessions: HashSet::new(),
+            pane_marks: HashMap::new(),
         }
     }
 }
@@ -562,8 +582,125 @@ impl super::TermWindow {
         with_store(|store| {
             let tree = store.tree();
             let filter = tree.matching_ids(&search);
-            tree.visible_rows(filter.as_ref()).len()
+            tree_lines(tree.visible_rows(filter.as_ref()), |id| {
+                self.open_session_tabs(id)
+            })
+            .len()
         })
+    }
+
+    /// The tabs to list under a session: none unless it was opened.
+    pub fn open_session_tabs(&self, id: NodeId) -> Vec<SessionTab> {
+        if self.sidebar.open_sessions.contains(&id) {
+            session_tabs(&id.workspace_name())
+        } else {
+            vec![]
+        }
+    }
+
+    /// List a session's tabs under it, or fold them away.
+    fn toggle_session_tabs(&mut self, id: NodeId) {
+        if !self.sidebar.open_sessions.remove(&id) {
+            self.sidebar.open_sessions.insert(id);
+        }
+        // Folding tabs away can leave the view scrolled past the end.
+        let total = self.sidebar_total_rows();
+        let capacity = self.sidebar_row_capacity();
+        self.sidebar.scroll_offset = clamp_scroll(total, self.sidebar.scroll_offset, capacity);
+        self.invalidate_sidebar();
+    }
+
+    /// Go to a tab listed under a session: make it the one in front in its
+    /// window, then bring that window up -- switching this one over to the
+    /// session if no other window is showing it.
+    fn activate_session_tab(&mut self, session: NodeId, tab_id: TabId) {
+        self.sidebar.selected = Some(session);
+        let mux = Mux::get();
+        let window_id = match mux.window_containing_tab(tab_id) {
+            Some(window_id) => window_id,
+            // Closed since the sidebar was drawn.
+            None => {
+                self.invalidate_sidebar();
+                return;
+            }
+        };
+
+        if window_id == self.mux_window_id {
+            let idx = mux
+                .get_window(window_id)
+                .and_then(|window| window.idx_by_id(tab_id));
+            if let Some(idx) = idx {
+                if let Err(err) = self.activate_tab(idx as isize) {
+                    log::error!("failed to activate tab {tab_id}: {err:#}");
+                }
+            }
+            self.invalidate_sidebar();
+            return;
+        }
+
+        if let Some(mut window) = mux.get_window_mut(window_id) {
+            if let Some(idx) = window.idx_by_id(tab_id) {
+                window.save_and_then_set_active(idx);
+            }
+        }
+
+        let front_end = crate::frontend::front_end();
+        if let Some(gui) = front_end.gui_window_for_mux_window(window_id) {
+            gui.window.focus();
+        } else {
+            let workspace = session.workspace_name();
+            match self.get_active_pane_or_overlay() {
+                Some(pane) => {
+                    if let Err(err) = self.perform_key_assignment(
+                        &pane,
+                        &KeyAssignment::SwitchToWorkspace {
+                            name: Some(workspace),
+                            spawn: None,
+                        },
+                    ) {
+                        log::error!("failed to switch to session {session}: {err:#}");
+                    }
+                }
+                None => self.switch_to_workspace(&Some(workspace), &None),
+            }
+        }
+        self.invalidate_sidebar();
+    }
+
+    /// A pane's title or progress changed: rebuild the sidebar if that
+    /// changes what it shows.
+    ///
+    /// Only then: a working Claude Code steps the spinner in its title about
+    /// once a second, and a rebuild re-shapes every row. Panes outside any
+    /// session are not shown at all.
+    pub fn sidebar_note_pane_activity(&mut self, pane_id: PaneId) {
+        if !self.sidebar_is_enabled() {
+            return;
+        }
+        let mark = match self.sidebar_pane_mark(pane_id) {
+            Some(mark) => mark,
+            None => return,
+        };
+        if self.sidebar.pane_marks.get(&pane_id) != Some(&mark) {
+            log::trace!("sidebar: pane {pane_id} is now {mark:?}; rebuilding");
+            self.sidebar.pane_marks.insert(pane_id, mark);
+            self.invalidate_sidebar();
+        }
+    }
+
+    fn sidebar_pane_mark(&self, pane_id: PaneId) -> Option<PaneMark> {
+        let mux = Mux::get();
+        let pane = mux.get_pane(pane_id)?;
+        let (_, window_id, _) = mux.resolve_pane_id(pane_id)?;
+        let workspace = mux.get_window(window_id)?.get_workspace().to_string();
+        let session = session_of_workspace(&workspace)?;
+        let (activity, title) = pane_activity(&pane.get_title(), &pane.get_progress());
+        let title = self
+            .sidebar
+            .open_sessions
+            .contains(&session)
+            .then_some(title);
+        Some((activity, title))
     }
 
     pub fn sidebar_scroll(&mut self, lines: isize) {
@@ -1563,6 +1700,28 @@ impl super::TermWindow {
 
         match item.item_type.clone() {
             UIItemType::SidebarNode(id) => self.mouse_event_sidebar_node(item, id, event),
+            UIItemType::SidebarSessionToggle(id) => match event.kind {
+                // The second press of a double click would only undo the first.
+                WMEK::Press(MousePress::Left)
+                    if self
+                        .last_mouse_click
+                        .as_ref()
+                        .map_or(true, |click| click.streak == 1) =>
+                {
+                    self.toggle_session_tabs(id)
+                }
+                // Part of its session's row, so the row's menu.
+                WMEK::Press(MousePress::Right) => {
+                    let (x, y) = (event.coords.x as f32, event.coords.y as f32);
+                    self.open_sidebar_menu(Some(id), x, y);
+                }
+                _ => {}
+            },
+            UIItemType::SidebarTab { session, tab_id } => {
+                if event.kind == WMEK::Press(MousePress::Left) {
+                    self.activate_session_tab(session, tab_id);
+                }
+            }
             // The box around the text, or the room after it.
             UIItemType::SidebarSearch => {
                 if matches!(event.kind, WMEK::Press(MousePress::Left)) {
@@ -1772,12 +1931,20 @@ impl super::TermWindow {
         let mut hovered = None;
         let mut last_drawn = None;
         for item in &self.ui_items {
-            if let UIItemType::SidebarNode(id) = item.item_type {
-                if y >= item.y as isize && y < (item.y + item.height) as isize {
-                    let fraction = (y - item.y as isize) as f32 / item.height.max(1) as f32;
-                    hovered = Some((id, fraction));
+            match item.item_type {
+                UIItemType::SidebarNode(id) => {
+                    if y >= item.y as isize && y < (item.y + item.height) as isize {
+                        let fraction = (y - item.y as isize) as f32 / item.height.max(1) as f32;
+                        hovered = Some((id, fraction));
+                    }
+                    last_drawn = Some((id, item.y + item.height));
                 }
-                last_drawn = Some((id, item.y + item.height));
+                // No place to put a node, but part of its session as far as
+                // the end of the tree is concerned.
+                UIItemType::SidebarTab { session, .. } => {
+                    last_drawn = Some((session, item.y + item.height));
+                }
+                _ => {}
             }
         }
 

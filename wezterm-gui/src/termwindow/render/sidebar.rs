@@ -4,6 +4,10 @@
 //! `render/borders.rs` for how that space is carved out.
 
 use crate::sessions::store::with_store;
+use crate::sessions::tabs::{
+    running_count, session_tabs, tree_lines, Activity, SessionTab, TreeLine, RUNNING_MARK,
+    WAITING_MARK,
+};
 use crate::sessions::{visible_range, NodeId, Placement, RowKind, SidebarPage, VisibleRow};
 use crate::termwindow::box_model::*;
 use crate::termwindow::sidebar::{
@@ -18,6 +22,7 @@ use crate::termwindow::UIItemType;
 use crate::utilsprites::RenderMetrics;
 use ::window::{Rect, RectF};
 use config::{Dimension, DimensionContext};
+use std::collections::HashMap;
 use std::rc::Rc;
 use wezterm_font::LoadedFont;
 use window::color::LinearRgba;
@@ -46,6 +51,18 @@ impl RowIcon {
             Self::Local => (icon::TERMINAL, palette::ICON_LOCAL),
         }
     }
+}
+
+/// What a tree row says about the terminals under it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RowCounts {
+    /// Tabs working right now.
+    running: usize,
+    /// Tabs open; only on a session's own row.
+    total: usize,
+    /// Whether a session's tabs are listed under it; None when it has none
+    /// to list.
+    open: Option<bool>,
 }
 
 /// The two nested boxes of a field: an edge `edge` drawn as a one pixel
@@ -164,9 +181,11 @@ impl crate::TermWindow {
                 let index = with_store(|store| {
                     let tree = store.tree();
                     let filter = tree.matching_ids(&search);
-                    tree.visible_rows(filter.as_ref())
-                        .iter()
-                        .position(|r| r.id == id)
+                    tree_lines(tree.visible_rows(filter.as_ref()), |id| {
+                        self.open_session_tabs(id)
+                    })
+                    .iter()
+                    .position(|line| matches!(line, TreeLine::Node(r) if r.id == id))
                 });
                 match index {
                     // Scrolled out of view; anchor at the top rather than
@@ -255,6 +274,19 @@ impl crate::TermWindow {
                 _ => None,
             })
         };
+        // The bottom of a node's row, or of the last of the tabs listed
+        // under it: what goes after a session goes after its tabs too.
+        let row_bottom = |id: NodeId| -> Option<f32> {
+            self.ui_items
+                .iter()
+                .filter(|item| match item.item_type {
+                    UIItemType::SidebarNode(row) => row == id,
+                    UIItemType::SidebarTab { session, .. } => session == id,
+                    _ => false,
+                })
+                .map(|item| (item.y + item.height) as f32)
+                .reduce(f32::max)
+        };
         let depth_of = |id: NodeId| -> usize {
             with_store(|store| {
                 store
@@ -284,11 +316,16 @@ impl crate::TermWindow {
 
         let line_at = match target {
             Placement::Before(id) => row_rect(id).map(|rect| line(rect.min_y(), depth_of(id))),
-            Placement::After(id) => row_rect(id).map(|rect| line(rect.max_y(), depth_of(id))),
+            Placement::After(id) => row_bottom(id).map(|y| line(y, depth_of(id))),
             Placement::LastIn(None) => self
                 .ui_items
                 .iter()
-                .filter(|item| matches!(item.item_type, UIItemType::SidebarNode(_)))
+                .filter(|item| {
+                    matches!(
+                        item.item_type,
+                        UIItemType::SidebarNode(_) | UIItemType::SidebarTab { .. }
+                    )
+                })
                 .last()
                 .map(|item| line((item.y + item.height) as f32, 0)),
             // Into a folder: its rounded row lit up in a wash of the accent.
@@ -369,7 +406,20 @@ impl crate::TermWindow {
                 return;
             }
 
-            let range = visible_range(rows.len(), scroll_offset, capacity);
+            // What each session on show is holding, looked up once: its row
+            // counts the tabs, and lists them under it when open.
+            let tabs: HashMap<NodeId, Vec<SessionTab>> = rows
+                .iter()
+                .filter(|row| row.kind == RowKind::Session)
+                .map(|row| (row.id, session_tabs(&row.id.workspace_name())))
+                .collect();
+            let open = &self.sidebar.open_sessions;
+            let lines = tree_lines(rows, |id| match tabs.get(&id) {
+                Some(tabs) if open.contains(&id) => tabs.clone(),
+                _ => vec![],
+            });
+
+            let range = visible_range(lines.len(), scroll_offset, capacity);
             // Measured once: a session row leaves a gap as wide as this.
             let arrow_width = self
                 .files_text_width(&format!("{} ", icon::CHEVRON_RIGHT))
@@ -377,7 +427,50 @@ impl crate::TermWindow {
             // A WSL session gets its own icon; which domains are WSL ones is
             // the config's to say, as it is for the session form.
             let domains = crate::sessions::dirs::Domains::wsl_only(&config::configuration());
-            for row in &rows[range] {
+            for line in &lines[range] {
+                let row = match line {
+                    TreeLine::Node(row) => row,
+                    TreeLine::Tab {
+                        session,
+                        depth,
+                        tab,
+                    } => {
+                        children.push(self.sidebar_tab_element(
+                            *session,
+                            *depth,
+                            tab,
+                            &font,
+                            &metrics,
+                            bounds.width(),
+                            pad,
+                            arrow_width,
+                        ));
+                        continue;
+                    }
+                };
+                let counts = match row.kind {
+                    RowKind::Session => {
+                        let tabs = tabs.get(&row.id).map(Vec::as_slice).unwrap_or(&[]);
+                        RowCounts {
+                            running: running_count(tabs),
+                            total: tabs.len(),
+                            open: (!tabs.is_empty()).then(|| open.contains(&row.id)),
+                        }
+                    }
+                    // A shut folder hides its sessions, and with them their
+                    // rows' counts; it says how many tabs are working inside.
+                    RowKind::Folder { expanded: false } => RowCounts {
+                        running: tree
+                            .find(row.id)
+                            .map(|folder| folder.session_ids())
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|id| running_count(&session_tabs(&id.workspace_name())))
+                            .sum(),
+                        ..RowCounts::default()
+                    },
+                    RowKind::Folder { expanded: true } => RowCounts::default(),
+                };
                 let row_icon = match row.kind {
                     RowKind::Folder { .. } => RowIcon::Folder,
                     RowKind::Session => {
@@ -411,6 +504,7 @@ impl crate::TermWindow {
                 children.push(self.sidebar_row_element(
                     row,
                     row_icon,
+                    counts,
                     &font,
                     &metrics,
                     bounds.width(),
@@ -898,6 +992,7 @@ impl crate::TermWindow {
         &self,
         row: &VisibleRow,
         row_icon: RowIcon,
+        counts: RowCounts,
         font: &Rc<LoadedFont>,
         metrics: &RenderMetrics,
         width: f32,
@@ -941,13 +1036,23 @@ impl crate::TermWindow {
             text_run(font, row.name.to_string(), name_color)
         };
 
-        let chevron = match row.kind {
-            RowKind::Folder { expanded: true } => Some(icon::CHEVRON_DOWN),
-            RowKind::Folder { expanded: false } => Some(icon::CHEVRON_RIGHT),
-            RowKind::Session => None,
+        let chevron = match (row.kind, counts.open) {
+            (RowKind::Folder { expanded: true }, _) | (RowKind::Session, Some(true)) => {
+                Some(icon::CHEVRON_DOWN)
+            }
+            (RowKind::Folder { expanded: false }, _) | (RowKind::Session, Some(false)) => {
+                Some(icon::CHEVRON_RIGHT)
+            }
+            (RowKind::Session, None) => None,
         };
         let (_, arrow_color) = row_side_colors(selected);
         let chevron = match chevron {
+            // A click anywhere on a folder's row folds it; on a session's row
+            // it switches to the session, so its tabs fold on the arrow.
+            Some(chevron) if row.kind == RowKind::Session => {
+                text_run(font, format!("{chevron} "), lin(arrow_color).into())
+                    .item_type(UIItemType::SidebarSessionToggle(row.id))
+            }
             Some(chevron) => text_run(font, format!("{chevron} "), lin(arrow_color).into()),
             // A gap as wide as the arrow, so that names line up under
             // folders. (Transparent text would still be drawn.)
@@ -955,6 +1060,32 @@ impl crate::TermWindow {
                 .min_width(Some(Dimension::Pixels(arrow_width))),
         };
         let (glyph, glyph_color) = row_icon.glyph();
+        let indent = row.depth as f32 * metrics.cell_size.width as f32 * INDENT_CELLS;
+
+        // The counts float over the right end of the row; a long name stops
+        // short of them rather than running on underneath.
+        let pill_width = |mark: &str, count: usize| {
+            self.files_text_width(&format!("{mark} {count}"))
+                .unwrap_or(0.)
+                + px(dpi, 12.)
+        };
+        let mut counts_width = 0.;
+        if counts.running > 0 {
+            counts_width += pill_width(RUNNING_MARK, counts.running);
+        }
+        if counts.total > 0 {
+            counts_width += pill_width(icon::DOT, counts.total);
+            if counts.running > 0 {
+                counts_width += px(dpi, 4.);
+            }
+        }
+        let name = if counts_width > 0. && !renaming {
+            let lead = arrow_width + self.files_text_width(&format!("{glyph} ")).unwrap_or(0.);
+            let room = self.sidebar_row_room(width, indent, pad) - lead - counts_width;
+            name.max_width(Some(Dimension::Pixels((room - px(dpi, 4.)).max(0.))))
+        } else {
+            name
+        };
 
         let mut parts = vec![
             chevron,
@@ -962,41 +1093,104 @@ impl crate::TermWindow {
             name,
         ];
 
-        // How many terminals this session is holding. Sessions keep running in
-        // the background once opened, so without this there is no way to see
-        // what is still alive behind the tree.
-        let running = match row.kind {
-            RowKind::Session => self.session_terminal_count(row.id),
-            RowKind::Folder { .. } => 0,
+        // How many tabs are working, and how many this session is holding.
+        // Sessions keep running in the background once opened, so without
+        // these there is no way to see what is alive, or busy, behind the
+        // tree.
+        let pill = |mark: &str, color: u32, count: usize| {
+            Element::new(
+                font,
+                ElementContent::Children(vec![
+                    text_run(font, format!("{mark} "), lin(color).into()),
+                    text_run(font, format!("{count}"), lin(palette::TEXT).into()),
+                ]),
+            )
+            .padding(BoxDimension {
+                left: Dimension::Pixels(px(dpi, 6.)),
+                right: Dimension::Pixels(px(dpi, 6.)),
+                top: Dimension::Pixels(0.),
+                bottom: Dimension::Pixels(0.),
+            })
+            .border_corners(Some(rounded(px(dpi, 7.))))
+            .colors(fill(lin(palette::PILL), lin(palette::TEXT)))
         };
-        if running > 0 {
-            let pill = lin(palette::PILL);
-            parts.push(
-                Element::new(
-                    font,
-                    ElementContent::Children(vec![
-                        text_run(font, format!("{} ", icon::DOT), lin(palette::OK).into()),
-                        text_run(font, format!("{running}"), lin(palette::TEXT).into()),
-                    ]),
-                )
-                .float(Float::Right)
-                .padding(BoxDimension {
-                    left: Dimension::Pixels(px(dpi, 6.)),
-                    right: Dimension::Pixels(px(dpi, 6.)),
+        let mut pills = vec![];
+        if counts.running > 0 {
+            pills.push(pill(RUNNING_MARK, palette::ACCENT, counts.running));
+        }
+        if counts.total > 0 {
+            let total = pill(icon::DOT, palette::OK, counts.total);
+            pills.push(if pills.is_empty() {
+                total
+            } else {
+                total.margin(BoxDimension {
+                    left: Dimension::Pixels(px(dpi, 4.)),
+                    right: Dimension::Pixels(0.),
                     top: Dimension::Pixels(0.),
                     bottom: Dimension::Pixels(0.),
                 })
-                .border_corners(Some(rounded(px(dpi, 7.))))
-                .colors(fill(pill, lin(palette::TEXT))),
+            });
+        }
+        if !pills.is_empty() {
+            // One float holding both: box_model miscounts the room that
+            // several floats on a line take.
+            parts.push(
+                Element::new(font, ElementContent::Children(pills))
+                    .float(Float::Right)
+                    .colors(ElementColors {
+                        border: BorderColor::default(),
+                        bg: LinearRgba::TRANSPARENT.into(),
+                        text: InheritableColor::Inherited,
+                    }),
             );
         }
 
-        let indent = row.depth as f32 * metrics.cell_size.width as f32 * INDENT_CELLS;
         self.sidebar_row_shell(
             font,
             parts,
             UIItemType::SidebarNode(row.id),
             selected,
+            indent,
+            width,
+            pad,
+        )
+    }
+
+    /// A tab listed under its open session: whether it is working, and its
+    /// title as the tab bar shows it.
+    fn sidebar_tab_element(
+        &self,
+        session: NodeId,
+        depth: usize,
+        tab: &SessionTab,
+        font: &Rc<LoadedFont>,
+        metrics: &RenderMetrics,
+        width: f32,
+        pad: f32,
+        arrow_width: f32,
+    ) -> Element {
+        let muted = || lin(palette::TEXT_MUTED).into();
+        let (mark, mark_color, title_color) = match tab.activity {
+            Activity::Running => (RUNNING_MARK, palette::ACCENT, InheritableColor::Inherited),
+            Activity::Idle => (WAITING_MARK, palette::TEXT_FAINT, muted()),
+            Activity::Unknown => (icon::TERMINAL, palette::TEXT_FAINT, muted()),
+        };
+        let parts = vec![
+            // Lined up with the session names one level in.
+            text_run(font, String::new(), InheritableColor::Inherited)
+                .min_width(Some(Dimension::Pixels(arrow_width))),
+            text_run(font, format!("{mark} "), lin(mark_color).into()),
+            text_run(font, tab.title.clone(), title_color),
+        ];
+        let indent = depth as f32 * metrics.cell_size.width as f32 * INDENT_CELLS;
+        self.sidebar_row_shell(
+            font,
+            parts,
+            UIItemType::SidebarTab {
+                session,
+                tab_id: tab.tab_id,
+            },
+            false,
             indent,
             width,
             pad,
