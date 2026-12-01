@@ -103,6 +103,13 @@ As features stabilize some brief notes about them will accumulate here.
   easier to spot the remaining candidates. Thanks to @mr-felixoid and @bew! #7752
 
 #### New
+* The [session sidebar](config/lua/config/session_sidebar_enabled.md) shows
+  which tabs are busy without switching to them: a running session's row
+  counts its busy tabs (**◑** and a number, also on a folded-up folder), and
+  the arrow in front of it lists its tabs under it, each marked busy, waiting
+  or neither, and a click on one goes to it. Busy is read from Claude Code's
+  title spinner or an `OSC 9;4` progress report. Counts and lists now also
+  update when a tab opens or closes in a session that isn't on screen.
 * The [session sidebar](config/lua/config/session_sidebar_enabled.md#wsl-sessions)
   has *新建 WSL 会话* on Windows: a session in a WSL distribution, picked from
   the ones installed, logging in as its default user or one named, without

@@ -30,6 +30,8 @@ whatever was running under the previous one alive in the background.
 | Click a session | Select it, and switch to it if it is already running |
 | Double click a session | Open it: start it if it isn't running, otherwise add a tab |
 | Click a folder | Expand or collapse it |
+| Click the arrow of a running session | List its tabs under it, or fold them away |
+| Click a listed tab | Go to it: switch to its session if need be, and bring the tab to the front |
 | Right click | 新建会话, 新建 SSH 会话, 新建 WSL 会话 (on Windows), 新建文件夹, 重命名, 编辑…, 删除 |
 | Drag an entry | Move it, and a folder with everything in it: a line marks the gap it will go into, a highlight the folder it will go inside. Below the last entry is the end of the top level. Not while searching |
 | Drag the right edge | Change the sidebar's width |
@@ -45,6 +47,24 @@ touched.
 Entries that are running show how many terminals they hold, on the right of the
 row. Sessions stay alive in the background once opened, so this is the only
 indication of what is still running behind the tree.
+
+In front of that count, **◑** and a number say how many of the session's tabs
+are busy, and a folded-up folder shows the same for the sessions inside it.
+A running session has an arrow in front of it that lists its tabs under it,
+each with its title as the tab bar shows it and a mark: ◑ busy, ✳ waiting
+for input, or a terminal icon when the program says neither. Which sessions
+are listed stays as it is for as long as the window is open. Busy is what
+the program in the tab tells the terminal:
+
+* [Claude Code](https://docs.anthropic.com/en/docs/claude-code) puts a
+  turning ◐/◑ at the front of the terminal title while it works and ✳ while
+  it waits, so a tab running it shows which it is doing.
+* A program that reports progress with `OSC 9;4` counts as busy while it
+  does; one that only sets an error state does not.
+* A tab with several panes is busy if any of them is.
+
+A shell running a long command says nothing either way, so its tab is never
+marked busy.
 
 Renaming happens in place: choosing *重命名* turns the row into an input field
 that takes the keyboard until you press <kbd>Enter</kbd> or <kbd>Esc</kbd>.
