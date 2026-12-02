@@ -34,8 +34,12 @@ use wezterm_term::{KeyCode, KeyModifiers};
 pub const MIN_SIDEBAR_CELLS: f32 = 8.;
 
 /// Rows above the tree on the session page: the page's title with its
-/// buttons, then the search box.
-pub const SESSIONS_HEADER_ROWS: usize = 2;
+/// buttons, the tab counts of every session added up, then the search box.
+pub const SESSIONS_HEADER_ROWS: usize = 3;
+
+/// The search box's row on the session page, counting from the top of the
+/// panel; the last of the `SESSIONS_HEADER_ROWS`.
+pub const SESSIONS_SEARCH_ROW: usize = SESSIONS_HEADER_ROWS - 1;
 
 /// The screen row, counting from the top of the panel, of the tree's
 /// `index_in_view`th visible row.
@@ -572,7 +576,7 @@ impl super::TermWindow {
             return 0;
         }
         let available = self.sidebar_bounds().height()
-            // the title and the search box above the tree
+            // the title, the counts and the search box above the tree
             - row_height * SESSIONS_HEADER_ROWS as f32;
         (available / row_height).floor().max(0.) as usize
     }
@@ -2078,10 +2082,11 @@ mod test {
     }
 
     #[test]
-    fn the_tree_starts_below_the_header_and_the_search_box() {
-        assert_eq!(SESSIONS_HEADER_ROWS, 2);
-        assert_eq!(tree_row_on_screen(0), 2);
-        assert_eq!(tree_row_on_screen(5), 7);
+    fn the_tree_starts_below_the_header_the_totals_and_the_search_box() {
+        assert_eq!(SESSIONS_HEADER_ROWS, 3);
+        assert_eq!(SESSIONS_SEARCH_ROW, 2);
+        assert_eq!(tree_row_on_screen(0), 3);
+        assert_eq!(tree_row_on_screen(5), 8);
     }
 
     #[test]

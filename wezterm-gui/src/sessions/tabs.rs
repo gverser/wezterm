@@ -100,6 +100,14 @@ pub fn running_count(tabs: &[SessionTab]) -> usize {
         .count()
 }
 
+/// How many tabs are running, and how many are open, across the tabs of
+/// several sessions put together.
+pub fn tab_totals<'a>(sessions: impl IntoIterator<Item = &'a [SessionTab]>) -> (usize, usize) {
+    sessions.into_iter().fold((0, 0), |(running, open), tabs| {
+        (running + running_count(tabs), open + tabs.len())
+    })
+}
+
 /// The tabs open in `workspace`, window by window, each in tab bar order.
 ///
 /// The title is the one the tab bar shows when no `format-tab-title` handler
@@ -310,5 +318,24 @@ mod test {
             2
         );
         assert_eq!(running_count(&[]), 0);
+    }
+
+    #[test]
+    fn sidebar_totals_add_up_every_sessions_tabs() {
+        let tab = |activity| SessionTab {
+            tab_id: 0,
+            title: String::new(),
+            activity,
+        };
+        let busy = [tab(Activity::Running), tab(Activity::Idle)];
+        let quiet = [tab(Activity::Unknown)];
+        let both = [tab(Activity::Running), tab(Activity::Running)];
+        assert_eq!(
+            tab_totals([&busy[..], &quiet[..], &[][..], &both[..]]),
+            (3, 5)
+        );
+        // Sessions open but none busy: the open count alone.
+        assert_eq!(tab_totals([&quiet[..], &quiet[..]]), (0, 2));
+        assert_eq!(tab_totals(std::iter::empty::<&[SessionTab]>()), (0, 0));
     }
 }

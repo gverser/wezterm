@@ -5,13 +5,14 @@
 
 use crate::sessions::store::with_store;
 use crate::sessions::tabs::{
-    running_count, session_tabs, tree_lines, Activity, SessionTab, TreeLine, RUNNING_MARK,
-    WAITING_MARK,
+    running_count, session_tabs, tab_totals, tree_lines, Activity, SessionTab, TreeLine,
+    RUNNING_MARK, WAITING_MARK,
 };
 use crate::sessions::{visible_range, NodeId, Placement, RowKind, SidebarPage, VisibleRow};
 use crate::termwindow::box_model::*;
 use crate::termwindow::sidebar::{
-    tree_row_on_screen, ContextMenu, MenuAction, SidebarFocus, SIDEBAR_LINE_HEIGHT,
+    tree_row_on_screen, ContextMenu, MenuAction, SidebarFocus, SESSIONS_SEARCH_ROW,
+    SIDEBAR_LINE_HEIGHT,
 };
 use crate::termwindow::text_edit::segment_elements;
 use crate::termwindow::theme::{
@@ -171,11 +172,12 @@ impl crate::TermWindow {
         let bounds = self.sidebar_panel_bounds();
         let row_height = self.sidebar_row_height();
 
-        // The session page has its title, then the search box, then the
-        // tree; the file page starts with its path bar.
+        // The session page has its title, the counts of every session, then
+        // the search box, then the tree; the file page starts with its path
+        // bar.
         let row = match focus {
             SidebarFocus::FilesPath => 0,
-            SidebarFocus::Search => 1,
+            SidebarFocus::Search => SESSIONS_SEARCH_ROW,
             SidebarFocus::Rename(id) => {
                 let search = self.sidebar.search.clone();
                 let index = with_store(|store| {
@@ -382,8 +384,22 @@ impl crate::TermWindow {
             return Ok(computed);
         }
 
+        // What every session is holding, looked up once: the row under the
+        // title adds it all up, a session's row counts its own and lists it
+        // when open, and a shut folder counts what is inside it.
+        let tabs: HashMap<NodeId, Vec<SessionTab>> = with_store(|store| {
+            store
+                .tree()
+                .sessions_with_names()
+                .into_iter()
+                .map(|(id, _)| (id, session_tabs(&id.workspace_name())))
+                .collect()
+        });
+        let totals = tab_totals(tabs.values().map(Vec::as_slice));
+
         let mut children = vec![
             self.sidebar_header_element(&font, bounds.width(), pad),
+            self.sidebar_totals_element(&font, bounds.width(), pad, totals),
             self.sidebar_search_element(&font, &metrics, bounds.width()),
         ];
 
@@ -406,13 +422,6 @@ impl crate::TermWindow {
                 return;
             }
 
-            // What each session on show is holding, looked up once: its row
-            // counts the tabs, and lists them under it when open.
-            let tabs: HashMap<NodeId, Vec<SessionTab>> = rows
-                .iter()
-                .filter(|row| row.kind == RowKind::Session)
-                .map(|row| (row.id, session_tabs(&row.id.workspace_name())))
-                .collect();
             let open = &self.sidebar.open_sessions;
             let lines = tree_lines(rows, |id| match tabs.get(&id) {
                 Some(tabs) if open.contains(&id) => tabs.clone(),
@@ -465,7 +474,8 @@ impl crate::TermWindow {
                             .map(|folder| folder.session_ids())
                             .unwrap_or_default()
                             .into_iter()
-                            .map(|id| running_count(&session_tabs(&id.workspace_name())))
+                            .filter_map(|id| tabs.get(&id))
+                            .map(|tabs| running_count(tabs))
                             .sum(),
                         ..RowCounts::default()
                     },
@@ -582,6 +592,77 @@ impl crate::TermWindow {
                 (width - pad - px(dpi, 10.)).max(0.),
             )))
             .colors(fill(panel, lin(palette::TEXT_MUTED)))
+    }
+
+    /// The row under the session page's title: how many tabs are working
+    /// (◑) and how many are open (●), every session added up, whether its
+    /// row is on screen, folded away or left out by the search. The rows
+    /// below count only their own, and a folded folder only its sessions'
+    /// working ones.
+    ///
+    /// Laid out like a tree row, so that the counts line up with theirs,
+    /// but not one: it neither lights up under the mouse nor takes clicks.
+    /// `totals` is (working, open), as `tab_totals` adds them up.
+    fn sidebar_totals_element(
+        &self,
+        font: &Rc<LoadedFont>,
+        width: f32,
+        pad: f32,
+        totals: (usize, usize),
+    ) -> Element {
+        let dpi = self.dimensions.dpi as f32;
+        let panel = lin(palette::PANEL);
+        let widths = row_widths(dpi, width, 0., pad);
+        let label = text_run(
+            font,
+            "全部会话".to_string(),
+            lin(palette::TEXT_MUTED).into(),
+        );
+        let parts = match self.sidebar_count_pills(font, totals.0, totals.1, true) {
+            // As on a tree row: the label stops short of the counts.
+            Some((pills, pills_width)) => vec![
+                label.max_width(Some(Dimension::Pixels(
+                    (widths.content - pills_width - px(dpi, 4.)).max(0.),
+                ))),
+                pills.float(Float::Right),
+            ],
+            None => vec![label],
+        };
+        Element::new(font, ElementContent::Children(parts))
+            .display(DisplayType::Block)
+            .line_height(Some(SIDEBAR_LINE_HEIGHT))
+            .margin(BoxDimension {
+                left: Dimension::Pixels(widths.margin),
+                right: Dimension::Pixels(widths.margin),
+                top: Dimension::Pixels(0.),
+                bottom: Dimension::Pixels(0.),
+            })
+            .padding(BoxDimension {
+                left: Dimension::Pixels(pad),
+                right: Dimension::Pixels(pad),
+                top: Dimension::Pixels(0.),
+                bottom: Dimension::Pixels(0.),
+            })
+            // The tree rows' accent bar, in the panel's colour: the same
+            // room taken, so that the counts end where theirs do.
+            .border(BoxDimension {
+                left: Dimension::Pixels(Self::sidebar_row_bar(dpi)),
+                right: Dimension::Pixels(0.),
+                top: Dimension::Pixels(0.),
+                bottom: Dimension::Pixels(0.),
+            })
+            .min_width(Some(Dimension::Pixels(widths.content)))
+            .max_width(Some(Dimension::Pixels(widths.box_max)))
+            .colors(ElementColors {
+                border: BorderColor {
+                    left: panel,
+                    top: panel,
+                    right: panel,
+                    bottom: panel,
+                },
+                bg: panel.into(),
+                text: lin(palette::TEXT_MUTED).into(),
+            })
     }
 
     fn sidebar_search_element(
@@ -1062,23 +1143,14 @@ impl crate::TermWindow {
         let (glyph, glyph_color) = row_icon.glyph();
         let indent = row.depth as f32 * metrics.cell_size.width as f32 * INDENT_CELLS;
 
+        // How many tabs are working, and how many this session is holding.
+        // Sessions keep running in the background once opened, so without
+        // these there is no way to see what is alive, or busy, behind the
+        // tree.
+        let pills = self.sidebar_count_pills(font, counts.running, counts.total, false);
         // The counts float over the right end of the row; a long name stops
         // short of them rather than running on underneath.
-        let pill_width = |mark: &str, count: usize| {
-            self.files_text_width(&format!("{mark} {count}"))
-                .unwrap_or(0.)
-                + px(dpi, 12.)
-        };
-        let mut counts_width = 0.;
-        if counts.running > 0 {
-            counts_width += pill_width(RUNNING_MARK, counts.running);
-        }
-        if counts.total > 0 {
-            counts_width += pill_width(icon::DOT, counts.total);
-            if counts.running > 0 {
-                counts_width += px(dpi, 4.);
-            }
-        }
+        let counts_width = pills.as_ref().map_or(0., |(_, width)| *width);
         let name = if counts_width > 0. && !renaming {
             let lead = arrow_width + self.files_text_width(&format!("{glyph} ")).unwrap_or(0.);
             let room = self.sidebar_row_room(width, indent, pad) - lead - counts_width;
@@ -1093,12 +1165,43 @@ impl crate::TermWindow {
             name,
         ];
 
-        // How many tabs are working, and how many this session is holding.
-        // Sessions keep running in the background once opened, so without
-        // these there is no way to see what is alive, or busy, behind the
-        // tree.
-        let pill = |mark: &str, color: u32, count: usize| {
-            Element::new(
+        if let Some((pills, _)) = pills {
+            parts.push(pills.float(Float::Right));
+        }
+
+        self.sidebar_row_shell(
+            font,
+            parts,
+            UIItemType::SidebarNode(row.id),
+            selected,
+            indent,
+            width,
+            pad,
+        )
+    }
+
+    /// Pills saying how many tabs are working (◑) and how many are open (●),
+    /// side by side, and how wide they are together. Unless `zeros` asks
+    /// for them, a count of 0 gets no pill, so this is None when both are.
+    fn sidebar_count_pills(
+        &self,
+        font: &Rc<LoadedFont>,
+        running: usize,
+        open: usize,
+        zeros: bool,
+    ) -> Option<(Element, f32)> {
+        let dpi = self.dimensions.dpi as f32;
+        let gap = px(dpi, 4.);
+        let mut pills = vec![];
+        let mut width = 0.;
+        for (mark, color, count) in [
+            (RUNNING_MARK, palette::ACCENT, running),
+            (icon::DOT, palette::OK, open),
+        ] {
+            if count == 0 && !zeros {
+                continue;
+            }
+            let mut pill = Element::new(
                 font,
                 ElementContent::Children(vec![
                     text_run(font, format!("{mark} "), lin(color).into()),
@@ -1112,48 +1215,33 @@ impl crate::TermWindow {
                 bottom: Dimension::Pixels(0.),
             })
             .border_corners(Some(rounded(px(dpi, 7.))))
-            .colors(fill(lin(palette::PILL), lin(palette::TEXT)))
-        };
-        let mut pills = vec![];
-        if counts.running > 0 {
-            pills.push(pill(RUNNING_MARK, palette::ACCENT, counts.running));
-        }
-        if counts.total > 0 {
-            let total = pill(icon::DOT, palette::OK, counts.total);
-            pills.push(if pills.is_empty() {
-                total
-            } else {
-                total.margin(BoxDimension {
-                    left: Dimension::Pixels(px(dpi, 4.)),
+            .colors(fill(lin(palette::PILL), lin(palette::TEXT)));
+            if !pills.is_empty() {
+                pill = pill.margin(BoxDimension {
+                    left: Dimension::Pixels(gap),
                     right: Dimension::Pixels(0.),
                     top: Dimension::Pixels(0.),
                     bottom: Dimension::Pixels(0.),
-                })
-            });
+                });
+                width += gap;
+            }
+            width += self
+                .files_text_width(&format!("{mark} {count}"))
+                .unwrap_or(0.)
+                + px(dpi, 12.);
+            pills.push(pill);
         }
-        if !pills.is_empty() {
-            // One float holding both: box_model miscounts the room that
-            // several floats on a line take.
-            parts.push(
-                Element::new(font, ElementContent::Children(pills))
-                    .float(Float::Right)
-                    .colors(ElementColors {
-                        border: BorderColor::default(),
-                        bg: LinearRgba::TRANSPARENT.into(),
-                        text: InheritableColor::Inherited,
-                    }),
-            );
+        if pills.is_empty() {
+            return None;
         }
-
-        self.sidebar_row_shell(
-            font,
-            parts,
-            UIItemType::SidebarNode(row.id),
-            selected,
-            indent,
-            width,
-            pad,
-        )
+        // One element holding both, so that a row floats a single box:
+        // box_model miscounts the room that several floats on a line take.
+        let pills = Element::new(font, ElementContent::Children(pills)).colors(ElementColors {
+            border: BorderColor::default(),
+            bg: LinearRgba::TRANSPARENT.into(),
+            text: InheritableColor::Inherited,
+        });
+        Some((pills, width))
     }
 
     /// A tab listed under its open session: whether it is working, and its

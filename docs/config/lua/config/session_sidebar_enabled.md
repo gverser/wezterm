@@ -66,6 +66,10 @@ the program in the tab tells the terminal:
 A shell running a long command says nothing either way, so its tab is never
 marked busy.
 
+The *全部会话* row under the title adds up every session, whether its row is
+on screen, folded away inside a folder or left out by the search: **◑** and
+the number of busy tabs, then the number of tabs open, both shown even at 0.
+
 Renaming happens in place: choosing *重命名* turns the row into an input field
 that takes the keyboard until you press <kbd>Enter</kbd> or <kbd>Esc</kbd>.
 Renaming never disturbs terminals that are already running under the entry,

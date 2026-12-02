@@ -103,6 +103,10 @@ As features stabilize some brief notes about them will accumulate here.
   easier to spot the remaining candidates. Thanks to @mr-felixoid and @bew! #7752
 
 #### New
+* The [session sidebar](config/lua/config/session_sidebar_enabled.md) has a
+  *全部会话* row under its title that adds up every session: how many tabs
+  are busy (**◑**) and how many are open, so the whole picture shows without
+  opening each folder.
 * Even pane sizes: splitting a pane now gives every pane in its row or column
   the same share instead of halving the split pane, and closing a pane evens
   out the rest of its row or column; panes elsewhere keep their size. Set
