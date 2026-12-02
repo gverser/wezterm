@@ -23,6 +23,24 @@ pub enum Tree<L, N = ()> {
     Leaf(L),
 }
 
+impl<L, N> Clone for Tree<L, N>
+where
+    L: Clone,
+    N: Clone,
+{
+    fn clone(&self) -> Self {
+        match self {
+            Self::Empty => Self::Empty,
+            Self::Node { left, right, data } => Self::Node {
+                left: left.clone(),
+                right: right.clone(),
+                data: data.clone(),
+            },
+            Self::Leaf(l) => Self::Leaf(l.clone()),
+        }
+    }
+}
+
 impl<L, N> PartialEq for Tree<L, N>
 where
     L: PartialEq,

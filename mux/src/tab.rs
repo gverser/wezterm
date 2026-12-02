@@ -80,6 +80,9 @@ struct TabInner {
     /// Rows reserved at the top of every leaf slot for its tab strip;
     /// always within `0..=MAX_HEADER_ROWS`.
     header_rows: usize,
+    /// Overrides `auto_equalize_panes`, so that tests need not change the
+    /// process-wide config.
+    auto_equalize: Option<bool>,
 }
 
 /// A Tab is a container of Panes
@@ -724,6 +727,352 @@ fn cell_dimensions(size: &TerminalSize) -> TerminalSize {
     }
 }
 
+/// The length of `size` along `direction`: its columns for a horizontal
+/// split, its rows for a vertical one.
+fn along(size: &TerminalSize, direction: SplitDirection) -> usize {
+    match direction {
+        SplitDirection::Horizontal => size.cols,
+        SplitDirection::Vertical => size.rows,
+    }
+}
+
+/// Sets the length of `size` along `direction` to `cells`.
+fn set_along(
+    size: &mut TerminalSize,
+    direction: SplitDirection,
+    cells: usize,
+    cell: &TerminalSize,
+) {
+    match direction {
+        SplitDirection::Horizontal => {
+            size.cols = cells;
+            size.pixel_width = cells.saturating_mul(cell.pixel_width);
+        }
+        SplitDirection::Vertical => {
+            size.rows = cells;
+            size.pixel_height = cells.saturating_mul(cell.pixel_height);
+        }
+    }
+    size.dpi = cell.dpi;
+}
+
+/// How many panes `tree` lines up along `direction`: the two sides of a
+/// split along `direction` add up, while those of a split across it lie
+/// level with each other and count as the larger.
+fn even_weight(tree: &Tree, direction: SplitDirection) -> usize {
+    match tree {
+        Tree::Node {
+            left,
+            right,
+            data: Some(data),
+        } => {
+            let (l, r) = (even_weight(left, direction), even_weight(right, direction));
+            if data.direction == direction {
+                l + r
+            } else {
+                l.max(r)
+            }
+        }
+        _ => 1,
+    }
+}
+
+/// Shares `dim` cells along `direction`, one of them for the divider,
+/// between the sides `left` and `right` of a split, in proportion to their
+/// `even_weight`. Cells that do not divide evenly go to `right`; each side
+/// keeps at least its minimum where `dim` has room for both, which the
+/// third value says.
+fn even_split(
+    left: &Tree,
+    right: &Tree,
+    dim: usize,
+    direction: SplitDirection,
+    header_rows: usize,
+) -> (usize, usize, bool) {
+    let wl = even_weight(left, direction);
+    let wr = even_weight(right, direction);
+    let total = wl + wr;
+    // The cells left for panes once every divider along `direction` in
+    // the widest line of panes is taken out.
+    let content = dim.saturating_sub(total - 1);
+    let first = content * wl / total + (wl - 1);
+    let pick = |(x, y): (usize, usize)| match direction {
+        SplitDirection::Horizontal => x,
+        SplitDirection::Vertical => y,
+    };
+    let min_first = pick(compute_min_size(left, header_rows));
+    let min_second = pick(compute_min_size(right, header_rows));
+    let first = first.min(dim.saturating_sub(1 + min_second)).max(min_first);
+    let fits = dim >= min_first + 1 + min_second;
+    (first, dim.saturating_sub(1 + first), fits)
+}
+
+/// Evens out the run of splits along `direction` at the top of `tree`,
+/// whose slot is `slot`: that split and every split along `direction` that
+/// is directly one of its sides, recursively, share the slot in proportion
+/// to `even_weight`. Any other side keeps its inner proportions as it is
+/// stretched or shrunk. Only split sizes change; no pane is resized.
+/// Returns whether every pane of the run got at least its minimum size;
+/// the run's minimum does not depend on how it is shared out, so this
+/// holds whenever the run fitted its slot in any layout.
+fn even_out_run(
+    tree: &mut Tree,
+    slot: &TerminalSize,
+    direction: SplitDirection,
+    cell: &TerminalSize,
+    header_rows: usize,
+) -> bool {
+    let (left, right, data) = match tree {
+        Tree::Node {
+            left,
+            right,
+            data: Some(data),
+        } if data.direction == direction => (left, right, data),
+        _ => return true,
+    };
+    let (first, second, mut fits) =
+        even_split(left, right, along(slot, direction), direction, header_rows);
+    let old = (
+        along(&data.first, direction),
+        along(&data.second, direction),
+    );
+    // Across the split both sides have the slot's size.
+    data.first = *slot;
+    data.second = *slot;
+    set_along(&mut data.first, direction, first, cell);
+    set_along(&mut data.second, direction, second, cell);
+
+    for (side, size, old) in [
+        (&mut **left, data.first, old.0),
+        (&mut **right, data.second, old.1),
+    ] {
+        let in_run = matches!(side, Tree::Node { data: Some(d), .. } if d.direction == direction);
+        if in_run {
+            fits &= even_out_run(side, &size, direction, cell, header_rows);
+        } else {
+            let delta = along(&size, direction) as isize - old as isize;
+            match direction {
+                SplitDirection::Horizontal => adjust_x_size(side, delta, cell, header_rows),
+                SplitDirection::Vertical => adjust_y_size(side, delta, cell, header_rows),
+            }
+        }
+    }
+    fits
+}
+
+/// Lays every split of `tree`, whose slot is `slot`, out afresh so that
+/// panes that line up get the same share, in both directions. Only split
+/// sizes change; no pane is resized. Returns whether every pane got at
+/// least its minimum size.
+fn even_out_all(
+    tree: &mut Tree,
+    slot: &TerminalSize,
+    cell: &TerminalSize,
+    header_rows: usize,
+) -> bool {
+    match tree {
+        Tree::Node {
+            left,
+            right,
+            data: Some(data),
+        } => {
+            let direction = data.direction;
+            let (first, second, fits) =
+                even_split(left, right, along(slot, direction), direction, header_rows);
+            data.first = *slot;
+            data.second = *slot;
+            set_along(&mut data.first, direction, first, cell);
+            set_along(&mut data.second, direction, second, cell);
+            let left_fits = even_out_all(left, &data.first, cell, header_rows);
+            let right_fits = even_out_all(right, &data.second, cell, header_rows);
+            fits && left_fits && right_fits
+        }
+        _ => true,
+    }
+}
+
+/// A step down a split tree: the direction of the split stepped through,
+/// and whether the step goes to its second (right or bottom) side.
+type PathStep = (SplitDirection, bool);
+
+/// The steps from the top of `tree` down to its leaf number `leaf`.
+fn path_to_leaf(tree: &Tree, mut leaf: usize) -> Option<Vec<PathStep>> {
+    let mut path = vec![];
+    let mut node = tree;
+    loop {
+        match node {
+            Tree::Leaf(_) => return (leaf == 0).then_some(path),
+            Tree::Node {
+                left,
+                right,
+                data: Some(data),
+            } => {
+                let on_left = left.num_leaves();
+                let go_right = leaf >= on_left;
+                if go_right {
+                    leaf -= on_left;
+                }
+                path.push((data.direction, go_right));
+                node = if go_right { right } else { left };
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// The split reached from the top of `tree` by `path`.
+fn split_at<'a>(tree: &'a Tree, path: &[PathStep]) -> Option<&'a SplitDirectionAndSize> {
+    let mut node = tree;
+    for &(_, go_right) in path {
+        node = match node {
+            Tree::Node { left, right, .. } => {
+                if go_right {
+                    right
+                } else {
+                    left
+                }
+            }
+            _ => return None,
+        };
+    }
+    match node {
+        Tree::Node {
+            data: Some(data), ..
+        } => Some(data),
+        _ => None,
+    }
+}
+
+/// The subtree of leaf number `leaf` of `tree`.
+fn nth_leaf_mut(tree: &mut Tree, mut leaf: usize) -> Option<&mut Tree> {
+    let mut node = tree;
+    loop {
+        if let Tree::Leaf(_) = node {
+            return (leaf == 0).then_some(node);
+        }
+        node = match node {
+            Tree::Node { left, right, .. } => {
+                let on_left = left.num_leaves();
+                if leaf < on_left {
+                    &mut **left
+                } else {
+                    leaf -= on_left;
+                    &mut **right
+                }
+            }
+            _ => return None,
+        };
+    }
+}
+
+/// Evens out, along `direction`, the run of splits that holds the spot
+/// reached from the top of `tree` by `path`: the run starts at the topmost
+/// of the splits along `direction` directly above the spot, or else at the
+/// spot itself. `slot` is the slot of `tree`. Leaves `tree` alone where
+/// `path` does not fit it. Returns what `even_out_run` does, or false for
+/// a path that does not fit.
+fn even_out_run_at(
+    tree: &mut Tree,
+    slot: &TerminalSize,
+    path: &[PathStep],
+    direction: SplitDirection,
+    cell: &TerminalSize,
+    header_rows: usize,
+) -> bool {
+    let start = path
+        .iter()
+        .rposition(|(d, _)| *d != direction)
+        .map_or(0, |i| i + 1);
+    let mut node = tree;
+    let mut slot = *slot;
+    for &(expected, go_right) in &path[..start] {
+        node = match node {
+            Tree::Node {
+                left,
+                right,
+                data: Some(data),
+            } if data.direction == expected => {
+                if go_right {
+                    slot = data.second;
+                    &mut **right
+                } else {
+                    slot = data.first;
+                    &mut **left
+                }
+            }
+            _ => return false,
+        };
+    }
+    even_out_run(node, &slot, direction, cell, header_rows)
+}
+
+/// The slot of every leaf of `tree`, whose slot is `slot`, in leaf order.
+fn tree_leaf_slots(tree: &Tree, slot: &TerminalSize, out: &mut Vec<TerminalSize>) {
+    match tree {
+        Tree::Empty => {}
+        Tree::Leaf(_) => out.push(*slot),
+        Tree::Node { left, right, data } => {
+            // A node without sizes has no slots to give; its leaves still
+            // count, as in `leaves`.
+            let (first, second) = match data {
+                Some(data) => (data.first, data.second),
+                None => (*slot, *slot),
+            };
+            tree_leaf_slots(left, &first, out);
+            tree_leaf_slots(right, &second, out);
+        }
+    }
+}
+
+/// The slot that each pane of `tree`, whose slot is `slot`, is in.
+fn slots_by_pane(tree: &Tree, slot: &TerminalSize) -> HashMap<PaneId, TerminalSize> {
+    let mut slots = vec![];
+    tree_leaf_slots(tree, slot, &mut slots);
+    let mut by_pane = HashMap::new();
+    for (stack, slot) in leaves(tree).into_iter().zip(slots) {
+        for pane in stack.panes() {
+            by_pane.insert(pane.pane_id(), slot);
+        }
+    }
+    by_pane
+}
+
+/// Resizes the members of every leaf of `tree`, whose slot is `slot`, that
+/// is not in the slot `before` has for it; panes that `before` lacks count
+/// as moved. If a pane refuses, the panes resized so far go back to their
+/// size in `before`, and the error is returned.
+fn resize_changed_leaves(
+    tree: &Tree,
+    slot: &TerminalSize,
+    before: &HashMap<PaneId, TerminalSize>,
+    header_rows: usize,
+) -> anyhow::Result<()> {
+    let old_slot = |stack: &PaneStack| {
+        stack
+            .panes()
+            .iter()
+            .find_map(|pane| before.get(&pane.pane_id()).copied())
+    };
+    let mut slots = vec![];
+    tree_leaf_slots(tree, slot, &mut slots);
+    let mut resized = vec![];
+    for (stack, slot) in leaves(tree).into_iter().zip(slots) {
+        if matches!(old_slot(stack), Some(old) if old.rows == slot.rows && old.cols == slot.cols) {
+            continue;
+        }
+        resized.push(stack);
+        if let Err(err) = stack.resize_all(member_size(&slot, header_rows)) {
+            for stack in resized {
+                if let Some(old) = old_slot(stack) {
+                    stack.resize_all(member_size(&old, header_rows)).ok();
+                }
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 /// Where `Mux::move_tab` puts a whole tab.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TabDest {
@@ -1055,6 +1404,21 @@ impl Tab {
         self.inner.lock().adjust_pane_size(direction, amount)
     }
 
+    /// Lays the whole tab out afresh so that panes side by side get the
+    /// same width and panes one above the other the same height. Each pane
+    /// whose size changes is resized once. Does nothing while zoomed, or
+    /// if a pane refuses its new size; returns whether the layout changed.
+    pub fn equalize_panes(&self) -> bool {
+        self.inner.lock().equalize_panes()
+    }
+
+    /// Makes splits and closes in this tab even out the panes, or not,
+    /// whatever `auto_equalize_panes` says.
+    #[cfg(test)]
+    pub fn set_auto_equalize(&self, enabled: bool) {
+        self.inner.lock().auto_equalize = Some(enabled);
+    }
+
     /// Activate an adjacent pane in the specified direction.
     /// In cases where there are multiple adjacent panes in the
     /// intended direction, we take the pane that has the largest
@@ -1339,7 +1703,21 @@ impl TabInner {
             title: String::new(),
             recency: Recency::default(),
             header_rows,
+            auto_equalize: None,
         }
+    }
+
+    /// Whether splits and closes even out the panes, per
+    /// `auto_equalize_panes`.
+    fn auto_equalize(&self) -> bool {
+        self.auto_equalize
+            .unwrap_or_else(|| configuration().auto_equalize_panes)
+    }
+
+    /// Whether `request` evens out the run of panes it joins rather than
+    /// halving the split pane: only a split at the default size does.
+    fn splits_evenly(&self, request: &SplitRequest) -> bool {
+        request.size == SplitSize::default() && self.auto_equalize()
     }
 
     fn sync_with_pane_tree<F>(&mut self, size: TerminalSize, root: PaneNode, mut make_pane: F)
@@ -2445,6 +2823,18 @@ impl TabInner {
         {
             let root_size = self.size;
             let header_rows = self.header_rows;
+            // With auto_equalize_panes the walk below only lays the splits
+            // out; afterwards the run each closed leaf left is evened out,
+            // and each pane whose slot changed is resized once. Not while
+            // zoomed: the splits then hold the size from before the zoom.
+            let even = self.zoomed.is_none() && self.auto_equalize();
+            let before = match self.pane.as_ref() {
+                Some(root) if even => slots_by_pane(root, &root_size),
+                _ => HashMap::new(),
+            };
+            // Where each closed leaf's sibling took its parent's place: the
+            // path there and the direction of the parent split.
+            let mut even_spots: Vec<(Vec<PathStep>, SplitDirection)> = vec![];
             let mut cursor = self.pane.take().unwrap().cursor();
             let mut pane_index = 0;
             let mut removed_indices = vec![];
@@ -2498,6 +2888,20 @@ impl TabInner {
 
                     if emptied {
                         removed_indices.push(pane_index);
+                        if even {
+                            let mut up = cursor.path_to_root();
+                            if let Some((_, Some(parent))) = up.next() {
+                                let mut path: Vec<PathStep> = up
+                                    .filter_map(|(branch, node)| {
+                                        node.as_ref().map(|node| {
+                                            (node.direction, branch == PathBranch::IsRight)
+                                        })
+                                    })
+                                    .collect();
+                                path.reverse();
+                                even_spots.push((path, parent.direction));
+                            }
+                        }
                         let parent;
                         match cursor.unsplit_leaf() {
                             Ok((c, _empty_stack, p)) => {
@@ -2527,11 +2931,13 @@ impl TabInner {
                         };
 
                         if let Some(unsplit) = cursor.leaf_mut() {
-                            unsplit.resize_all(member_size(&size, header_rows)).ok();
+                            if !even {
+                                unsplit.resize_all(member_size(&size, header_rows)).ok();
+                            }
                         } else {
                             self.apply_pane_size(size, &mut cursor);
                         }
-                    } else if layout_changed {
+                    } else if layout_changed && !even {
                         // Apply our revised size to the tty
                         stack.resize_all(member_size(&pane_size, header_rows)).ok();
                     }
@@ -2546,6 +2952,23 @@ impl TabInner {
                         self.pane.replace(c.tree());
                         break;
                     }
+                }
+            }
+
+            if even && layout_changed {
+                if let Some(root) = self.pane.as_mut() {
+                    for (path, direction) in &even_spots {
+                        even_out_run_at(
+                            root,
+                            &root_size,
+                            path,
+                            *direction,
+                            &cell_dims,
+                            header_rows,
+                        );
+                    }
+                    // Panes that refuse keep their old size, as above.
+                    resize_changed_leaves(root, &root_size, &before, header_rows).ok();
                 }
             }
 
@@ -2926,6 +3349,22 @@ impl TabInner {
         // A leaf needs a member row below its header rows.
         let min_rows = min_leaf_rows(self.header_rows);
 
+        if self.splits_evenly(&request) && !(request.top_level && self.zoomed.is_some()) {
+            if !request.top_level {
+                // As below.
+                self.set_zoomed(false);
+            }
+            // Any stack does to stand in for the new pane's while laying
+            // the split out.
+            let leaf = if request.top_level { 0 } else { pane_index };
+            if let Some(stand_in) = self.with_leaf_at(leaf, |stack| stack.clone()) {
+                if let Ok((_, _, split)) = self.plan_even_split(pane_index, request, stand_in) {
+                    return Some(split);
+                }
+            }
+            // Fall through: split_and_insert will refuse as before.
+        }
+
         if request.top_level {
             return Some(split_slot(&self.size, request, min_rows, &cell_dims));
         }
@@ -2957,6 +3396,156 @@ impl TabInner {
             anyhow::bail!("No space for split!");
         }
         Ok(())
+    }
+
+    /// Lays out the split that `split_and_insert` makes for a request that
+    /// `splits_evenly`, on a copy of the tree with `stack` in the new leaf:
+    /// the run of splits along the request's direction that the new split
+    /// joins is evened out. Nothing in the tab changes and no pane is
+    /// resized. Returns the laid out tree, the index of the new leaf and
+    /// the sizes of the new split.
+    fn plan_even_split(
+        &mut self,
+        pane_index: usize,
+        request: SplitRequest,
+        stack: PaneStack,
+    ) -> anyhow::Result<(Tree, usize, SplitDirectionAndSize)> {
+        let cell = self.cell_dimensions();
+        let header_rows = self.header_rows;
+        let size = self.size;
+        let mut tree = self
+            .pane
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("tab {} has no panes", self.id))?
+            .clone();
+        let new = Tree::Leaf(stack);
+        // The new split starts with both sides the size of what it splits,
+        // which leaves the existing side as it is; evening the run out below
+        // sizes the split, stretching or shrinking the existing side once.
+        let before_evening = |slot: TerminalSize| SplitDirectionAndSize {
+            direction: request.direction,
+            first: slot,
+            second: slot,
+        };
+
+        let new_leaf = if request.top_level && !matches!(tree, Tree::Leaf(_)) {
+            let leaves = tree.num_leaves();
+            let (left, right) = if request.target_is_second {
+                (tree, new)
+            } else {
+                (new, tree)
+            };
+            tree = Tree::Node {
+                left: Box::new(left),
+                right: Box::new(right),
+                data: Some(before_evening(size)),
+            };
+            if request.target_is_second {
+                leaves
+            } else {
+                0
+            }
+        } else {
+            let slot = self.slot_of_leaf(pane_index).ok_or_else(|| {
+                anyhow::anyhow!("invalid pane_index {}; cannot split!", pane_index)
+            })?;
+            let leaf = nth_leaf_mut(&mut tree, pane_index).ok_or_else(|| {
+                anyhow::anyhow!("invalid pane_index {}; cannot split!", pane_index)
+            })?;
+            let existing = std::mem::replace(leaf, Tree::Empty);
+            let (left, right) = if request.target_is_second {
+                (existing, new)
+            } else {
+                (new, existing)
+            };
+            *leaf = Tree::Node {
+                left: Box::new(left),
+                right: Box::new(right),
+                data: Some(before_evening(slot)),
+            };
+            if request.target_is_second {
+                pane_index + 1
+            } else {
+                pane_index
+            }
+        };
+
+        // The new split is the new leaf's parent; even out from there.
+        // Whether there is room is a matter of the whole run, not of
+        // halving the split pane: after a pane of the run was moved away to
+        // go beside it, say, the split pane may be too small to halve while
+        // the run still has room to share out.
+        let mut above = path_to_leaf(&tree, new_leaf)
+            .ok_or_else(|| anyhow::anyhow!("tab {} lost its new leaf", self.id))?;
+        above.pop();
+        if !even_out_run_at(
+            &mut tree,
+            &size,
+            &above,
+            request.direction,
+            &cell,
+            header_rows,
+        ) {
+            anyhow::bail!("No space for split!");
+        }
+        let split = *split_at(&tree, &above)
+            .ok_or_else(|| anyhow::anyhow!("tab {} lost its new split", self.id))?;
+        Ok((tree, new_leaf, split))
+    }
+
+    /// `split_and_insert` for a request that `splits_evenly`: as there,
+    /// but the panes whose slot the evened out run changes are resized,
+    /// each once, and the existing leaf only if it moved.
+    fn split_and_insert_evenly(
+        &mut self,
+        pane_index: usize,
+        request: SplitRequest,
+        pane: Arc<dyn Pane>,
+    ) -> anyhow::Result<usize> {
+        let top_level =
+            request.top_level && !matches!(self.pane.as_ref(), Some(Tree::Leaf(_)) | None);
+        let (tree, new_leaf, _) =
+            self.plan_even_split(pane_index, request, PaneStack::new(pane))?;
+        let before = match self.pane.as_ref() {
+            Some(root) => slots_by_pane(root, &self.size),
+            None => HashMap::new(),
+        };
+        resize_changed_leaves(&tree, &self.size, &before, self.header_rows)?;
+        self.pane.replace(tree);
+
+        // Focus as split_and_insert gives it.
+        if top_level || request.target_is_second {
+            self.active = new_leaf;
+            self.recency.tag(new_leaf);
+        }
+        log::debug!("split info after even split: {:#?}", self.iter_splits());
+        Ok(new_leaf)
+    }
+
+    fn equalize_panes(&mut self) -> bool {
+        if self.zoomed.is_some() {
+            return false;
+        }
+        let cell = self.cell_dimensions();
+        let header_rows = self.header_rows;
+        let size = self.size;
+        let root = match self.pane.as_ref() {
+            Some(root) => root,
+            None => return false,
+        };
+        let mut tree = root.clone();
+        if !even_out_all(&mut tree, &size, &cell, header_rows) {
+            log::warn!("equalize_panes: tab {} is too small to even out", self.id);
+            return false;
+        }
+        let before = slots_by_pane(root, &size);
+        if let Err(err) = resize_changed_leaves(&tree, &size, &before, header_rows) {
+            log::warn!("equalize_panes: tab {} left as it was: {:#}", self.id, err);
+            return false;
+        }
+        self.pane.replace(tree);
+        Mux::try_get().map(|mux| mux.notify(MuxNotification::TabResized(self.id)));
+        true
     }
 
     fn take_tree(&mut self) -> Option<DetachedTree> {
@@ -3058,6 +3647,12 @@ impl TabInner {
                 tree,
             ));
         }
+        // The new split takes the leaf's place, so the path to the leaf
+        // leads to it.
+        let even_path = match self.pane.as_ref() {
+            Some(root) if self.splits_evenly(&request) => path_to_leaf(root, leaf),
+            _ => None,
+        };
         let cursor = match self
             .pane
             .take()
@@ -3106,6 +3701,17 @@ impl TabInner {
             }
         });
         self.pane.replace(cursor.tree());
+        if let Some(path) = even_path {
+            let size = self.size;
+            even_out_run_at(
+                self.pane.as_mut().unwrap(),
+                &size,
+                &path,
+                request.direction,
+                &cell_dims,
+                header_rows,
+            );
+        }
         apply_sizes_from_splits(self.pane.as_ref().unwrap(), &self.size, header_rows);
 
         let first_grafted = if request.target_is_second {
@@ -3432,6 +4038,10 @@ impl TabInner {
     ) -> anyhow::Result<usize> {
         if self.zoomed.is_some() {
             anyhow::bail!("cannot split while zoomed");
+        }
+
+        if self.splits_evenly(&request) {
+            return self.split_and_insert_evenly(pane_index, request, pane);
         }
 
         {
@@ -4710,6 +5320,8 @@ mod test {
         // its second 1; apply_pane_size keeps the inner first at 5 and saturates the inner
         // second to 0. So heights 22 / 5 / 0 at tops 0 / 23 / 29.
         let tab = vertical_pair(0);
+        // Upstream halves the split pane.
+        tab.set_auto_equalize(false);
         let vert = SplitRequest {
             direction: SplitDirection::Vertical,
             ..Default::default()
@@ -4924,6 +5536,8 @@ mod test {
     #[test]
     fn graft_puts_a_whole_tree_beside_the_target() {
         let target = single(1, 1, size(24, 80));
+        // The halving layout; graft_evens_out_the_run covers the even one.
+        target.set_auto_equalize(false);
         let source = horizontal_pair(1, 2, 3); // [2 | 3], 3 active
         let tree = source.take_tree().unwrap();
         assert!(source.is_dead(), "a tab whose tree was taken has no panes");
@@ -4976,6 +5590,8 @@ mod test {
     #[test]
     fn graft_before_the_target_puts_the_tree_first() {
         let target = single(1, 1, size(24, 80));
+        // The halving layout, which rounds towards the new side.
+        target.set_auto_equalize(false);
         let source = single(1, 2, size(24, 80));
         target
             .graft(
@@ -5569,5 +6185,356 @@ mod test {
     #[test]
     fn tab_is_send_and_sync() {
         assert!(is_send_and_sync::<Tab>());
+    }
+
+    /// Splits the leaf holding `pane_id` as `request` asks, putting a new
+    /// pane `new_id` there, sized as compute_split_size says.
+    fn split_beside(tab: &Tab, pane_id: PaneId, request: SplitRequest, new_id: PaneId) {
+        let leaf = tab.leaf_index_of(pane_id).unwrap();
+        let split = tab.compute_split_size(leaf, request).unwrap();
+        tab.split_and_insert(leaf, request, FakePane::new(new_id, split.second))
+            .unwrap();
+    }
+
+    /// (pane id, left, width) of every visible pane, in leaf order.
+    fn columns(tab: &Tab) -> Vec<(PaneId, usize, usize)> {
+        tab.iter_panes()
+            .iter()
+            .map(|p| (p.pane.pane_id(), p.left, p.width))
+            .collect()
+    }
+
+    /// Every pane is sized for the slot it is in.
+    fn assert_panes_fit(tab: &Tab) {
+        let h = tab.header_rows();
+        for s in tab.iter_stacks() {
+            let slot = TerminalSize {
+                rows: s.height,
+                cols: s.width,
+                pixel_width: s.pixel_width,
+                pixel_height: s.pixel_height,
+                dpi: 96,
+            };
+            for p in &s.panes {
+                let have = current_size(p);
+                let want = member_size(&slot, h);
+                assert_eq!(
+                    (have.rows, have.cols),
+                    (want.rows, want.cols),
+                    "pane {}",
+                    p.pane_id()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn split_even_spreads_a_row_evenly() {
+        for h in [0, 1] {
+            let tab = single(h, 1, size(24, 80));
+            tab.set_auto_equalize(true);
+            let right = beside(SplitDirection::Horizontal, true);
+            split_beside(&tab, 1, right, 2);
+            split_beside(&tab, 2, right, 3);
+            split_beside(&tab, 3, right, 4);
+            // 80 columns less 3 dividers is 77: 19 each, the spare one last.
+            assert_eq!(
+                columns(&tab),
+                vec![(1, 0, 19), (2, 20, 19), (3, 40, 19), (4, 60, 20)],
+                "h = {}",
+                h
+            );
+            assert_panes_fit(&tab);
+        }
+    }
+
+    #[test]
+    fn split_even_resizes_each_moved_pane_once() {
+        let tab = single(1, 1, size(24, 80));
+        tab.set_auto_equalize(true);
+        let right = beside(SplitDirection::Horizontal, true);
+        split_beside(&tab, 1, right, 2);
+        let panes = tab.iter_all_panes();
+        let before = resize_counts(&panes);
+        split_beside(&tab, 2, right, 3);
+        // 1 and 2 both narrow to a third, once each.
+        let after = resize_counts(&panes);
+        assert_eq!(
+            after
+                .iter()
+                .zip(&before)
+                .map(|(a, b)| a - b)
+                .collect::<Vec<_>>(),
+            vec![1, 1]
+        );
+        // The new pane was created at its final width and resized once
+        // into its slot, as split_and_insert always did.
+        let new = tab.iter_all_panes().pop().unwrap();
+        assert_eq!(resize_count(&new), 1);
+        assert_eq!(current_size(&new).cols, 26);
+    }
+
+    #[test]
+    fn split_even_leaves_other_rows_alone() {
+        // [1 | (2 / 3)], then 3 split to the right: only the bottom right
+        // row changes; 1 keeps its half.
+        let tab = horizontal_pair(0, 1, 2);
+        tab.set_auto_equalize(true);
+        split_beside(&tab, 2, beside(SplitDirection::Vertical, true), 3);
+        split_beside(&tab, 3, beside(SplitDirection::Horizontal, true), 4);
+        let p = tab.iter_panes();
+        let by_id = |id: PaneId| p.iter().find(|p| p.pane.pane_id() == id).unwrap();
+        assert_eq!((by_id(1).left, by_id(1).width), (0, 39));
+        assert_eq!((by_id(2).left, by_id(2).width), (40, 40));
+        assert_eq!((by_id(3).left, by_id(3).width), (40, 19));
+        assert_eq!((by_id(4).left, by_id(4).width), (60, 20));
+        // 24 rows less the divider: 11 above, 12 below.
+        assert_eq!(
+            (by_id(2).height, by_id(3).height, by_id(4).height),
+            (11, 12, 12)
+        );
+        assert_panes_fit(&tab);
+    }
+
+    #[test]
+    fn split_even_counts_a_split_across_as_its_widest_row() {
+        // [1 | (2 / (3 | 4))]: splitting 1 to the right makes four columns
+        // of a quarter each, with 2 spanning the right two.
+        let tab = horizontal_pair(0, 1, 2);
+        tab.set_auto_equalize(true);
+        split_beside(&tab, 2, beside(SplitDirection::Vertical, true), 3);
+        split_beside(&tab, 3, beside(SplitDirection::Horizontal, true), 4);
+        split_beside(&tab, 1, beside(SplitDirection::Horizontal, true), 5);
+        let p = tab.iter_panes();
+        let width = |id: PaneId| p.iter().find(|p| p.pane.pane_id() == id).unwrap().width;
+        assert_eq!([1, 5, 2, 3, 4].map(width), [19, 19, 40, 19, 20]);
+        assert_panes_fit(&tab);
+    }
+
+    #[test]
+    fn split_even_top_level_joins_the_row() {
+        let tab = horizontal_pair(0, 1, 2);
+        tab.set_auto_equalize(true);
+        let request = SplitRequest {
+            top_level: true,
+            ..beside(SplitDirection::Horizontal, true)
+        };
+        split_beside(&tab, 2, request, 3);
+        assert_eq!(columns(&tab), vec![(1, 0, 26), (2, 27, 26), (3, 54, 26)]);
+        assert_eq!(tab.get_active_pane().unwrap().pane_id(), 3);
+        assert_panes_fit(&tab);
+    }
+
+    #[test]
+    fn split_even_off_halves_the_split_pane() {
+        let tab = single(0, 1, size(24, 80));
+        tab.set_auto_equalize(false);
+        let right = beside(SplitDirection::Horizontal, true);
+        split_beside(&tab, 1, right, 2);
+        split_beside(&tab, 2, right, 3);
+        assert_eq!(columns(&tab), vec![(1, 0, 39), (2, 40, 19), (3, 60, 20)]);
+    }
+
+    #[test]
+    fn split_even_skips_an_explicit_size() {
+        let tab = single(0, 1, size(24, 80));
+        tab.set_auto_equalize(true);
+        let right = beside(SplitDirection::Horizontal, true);
+        split_beside(&tab, 1, right, 2);
+        let request = SplitRequest {
+            size: SplitSize::Cells(10),
+            ..right
+        };
+        split_beside(&tab, 2, request, 3);
+        assert_eq!(columns(&tab), vec![(1, 0, 39), (2, 40, 29), (3, 70, 10)]);
+    }
+
+    #[test]
+    fn split_even_refused_resize_leaves_the_tab_as_it_was() {
+        let tab = single(0, 1, size(24, 80));
+        tab.set_auto_equalize(true);
+        let right = beside(SplitDirection::Horizontal, true);
+        split_beside(&tab, 1, right, 2);
+        let before = columns(&tab);
+        let first = tab.iter_all_panes().remove(0);
+        set_fail_resize(&first, true);
+        let leaf = tab.leaf_index_of(2).unwrap();
+        assert!(tab
+            .split_and_insert(leaf, right, FakePane::new(3, size(24, 26)))
+            .is_err());
+        set_fail_resize(&first, false);
+        assert_eq!(columns(&tab), before);
+        assert_panes_fit(&tab);
+    }
+
+    #[test]
+    fn close_even_spreads_the_rest_of_the_row() {
+        let tab = single(1, 1, size(24, 80));
+        tab.set_auto_equalize(true);
+        let right = beside(SplitDirection::Horizontal, true);
+        split_beside(&tab, 1, right, 2);
+        split_beside(&tab, 2, right, 3);
+        let panes = tab.iter_all_panes();
+        let before = resize_counts(&panes);
+        tab.remove_pane(2);
+        assert_eq!(columns(&tab), vec![(1, 0, 39), (3, 40, 40)]);
+        assert_panes_fit(&tab);
+        let after = resize_counts(&panes);
+        assert_eq!(
+            [0, 2].map(|i| after[i] - before[i]),
+            [1, 1],
+            "each pane left is resized once"
+        );
+    }
+
+    #[test]
+    fn close_even_leaves_other_rows_alone() {
+        // [1 | (2 / (3 | 4 | 5))]: closing 4 spreads 3 and 5 over the
+        // bottom right; 1 and 2 keep their size and are not resized.
+        let tab = horizontal_pair(0, 1, 2);
+        tab.set_auto_equalize(true);
+        split_beside(&tab, 2, beside(SplitDirection::Vertical, true), 3);
+        let right = beside(SplitDirection::Horizontal, true);
+        split_beside(&tab, 3, right, 4);
+        split_beside(&tab, 4, right, 5);
+        let panes = tab.iter_all_panes();
+        let before = resize_counts(&panes);
+        tab.remove_pane(4);
+        let p = tab.iter_panes();
+        let width = |id: PaneId| p.iter().find(|p| p.pane.pane_id() == id).unwrap().width;
+        assert_eq!([1, 2, 3, 5].map(width), [39, 40, 19, 20]);
+        let after = resize_counts(&panes);
+        assert_eq!([0, 1].map(|i| after[i] - before[i]), [0, 0]);
+        assert_panes_fit(&tab);
+    }
+
+    #[test]
+    fn close_even_off_gives_the_room_to_the_neighbor() {
+        let tab = single(0, 1, size(24, 80));
+        tab.set_auto_equalize(true);
+        let right = beside(SplitDirection::Horizontal, true);
+        split_beside(&tab, 1, right, 2);
+        split_beside(&tab, 2, right, 3);
+        tab.set_auto_equalize(false);
+        tab.remove_pane(2);
+        assert_eq!(columns(&tab), vec![(1, 0, 26), (3, 27, 53)]);
+        assert_panes_fit(&tab);
+    }
+
+    #[test]
+    fn equalize_evens_out_the_whole_tab() {
+        // Built halving: ([1 | (2 | 3)] / 4), then the row of three made
+        // taller.
+        let tab = single(1, 1, size(24, 80));
+        tab.set_auto_equalize(false);
+        split_beside(&tab, 1, beside(SplitDirection::Vertical, true), 4);
+        let right = beside(SplitDirection::Horizontal, true);
+        split_beside(&tab, 1, right, 2);
+        split_beside(&tab, 2, right, 3);
+        tab.set_active_idx(0);
+        tab.adjust_pane_size(PaneDirection::Down, 5);
+        assert_ne!(columns(&tab)[0].2, 26);
+
+        assert!(tab.equalize_panes());
+        let p = tab.iter_panes();
+        let get = |id: PaneId| p.iter().find(|p| p.pane.pane_id() == id).unwrap();
+        assert_eq!([1, 2, 3].map(|id| get(id).width), [26, 26, 26]);
+        assert_eq!(get(4).width, 80);
+        // 24 rows less the divider: slots of 11 and 12, each with a header
+        // row on top.
+        assert_eq!(
+            (get(1).top, get(1).height, get(4).top, get(4).height),
+            (1, 10, 13, 11)
+        );
+        assert_panes_fit(&tab);
+
+        // Already even: nothing is resized.
+        let panes = tab.iter_all_panes();
+        let before = resize_counts(&panes);
+        assert!(tab.equalize_panes());
+        assert_eq!(resize_counts(&panes), before);
+    }
+
+    #[test]
+    fn equalize_does_nothing_while_zoomed() {
+        let tab = single(0, 1, size(24, 80));
+        tab.set_auto_equalize(false);
+        let right = beside(SplitDirection::Horizontal, true);
+        split_beside(&tab, 1, right, 2);
+        split_beside(&tab, 2, right, 3);
+        let before = columns(&tab);
+        tab.set_zoomed(true);
+        assert!(!tab.equalize_panes());
+        tab.set_zoomed(false);
+        assert_eq!(columns(&tab), before);
+    }
+
+    #[test]
+    fn equalize_refused_resize_leaves_the_tab_as_it_was() {
+        let tab = single(0, 1, size(24, 80));
+        tab.set_auto_equalize(false);
+        let right = beside(SplitDirection::Horizontal, true);
+        split_beside(&tab, 1, right, 2);
+        split_beside(&tab, 2, right, 3);
+        let before = columns(&tab);
+        let third = tab.iter_all_panes().pop().unwrap();
+        set_fail_resize(&third, true);
+        assert!(!tab.equalize_panes());
+        set_fail_resize(&third, false);
+        assert_eq!(columns(&tab), before);
+        assert_panes_fit(&tab);
+    }
+
+    #[test]
+    fn graft_evens_out_the_run() {
+        let target = horizontal_pair(1, 1, 2); // [1 | 2]
+        target.set_auto_equalize(true);
+        let source = horizontal_pair(1, 3, 4); // [3 | 4]
+        target
+            .graft(
+                2,
+                beside(SplitDirection::Horizontal, true),
+                source.take_tree().unwrap(),
+            )
+            .map_err(|(err, _)| err)
+            .unwrap();
+        // Four columns: 77 cells once the dividers are out, 19 each, the
+        // spare one last.
+        assert_eq!(
+            columns(&target),
+            vec![(1, 0, 19), (2, 20, 19), (3, 40, 19), (4, 60, 20)]
+        );
+        assert_panes_fit(&target);
+    }
+
+    #[test]
+    fn split_even_fits_where_halving_would_not() {
+        // A pane moved beside another of its own column is taken out first,
+        // which evens the column out: that can leave the target too short to
+        // halve while the column still has room for one more pane.
+        let tab = single(1, 1, size(24, 80));
+        tab.set_auto_equalize(true);
+        let below = beside(SplitDirection::Vertical, true);
+        for id in 2..=6 {
+            split_beside(&tab, id - 1, below, id);
+        }
+        // Pane 1 as tall as the others allow.
+        tab.resize_split_by(0, 24);
+        let height = |id: PaneId| {
+            tab.iter_stacks()
+                .iter()
+                .find(|s| s.panes.iter().any(|p| p.pane_id() == id))
+                .unwrap()
+                .height
+        };
+        assert_eq!(height(1), 9);
+        tab.check_split(0, below).unwrap();
+
+        tab.remove_pane(6);
+        assert_eq!(height(1), 4, "a 4 row slot cannot be halved");
+        split_beside(&tab, 1, below, 7);
+        let heights: Vec<usize> = tab.iter_stacks().iter().map(|s| s.height).collect();
+        assert_eq!(heights, vec![3, 3, 3, 3, 3, 4]);
+        assert_panes_fit(&tab);
     }
 }

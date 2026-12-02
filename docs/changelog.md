@@ -103,6 +103,12 @@ As features stabilize some brief notes about them will accumulate here.
   easier to spot the remaining candidates. Thanks to @mr-felixoid and @bew! #7752
 
 #### New
+* Even pane sizes: splitting a pane now gives every pane in its row or column
+  the same share instead of halving the split pane, and closing a pane evens
+  out the rest of its row or column; panes elsewhere keep their size. Set
+  [auto_equalize_panes](config/lua/config/auto_equalize_panes.md) to `false`
+  for the old halving. [EqualizePanes](config/lua/keyassignment/EqualizePanes.md)
+  (`CTRL+SHIFT+ALT+=`) evens out the whole window tab on demand.
 * The [session sidebar](config/lua/config/session_sidebar_enabled.md) shows
   which tabs are busy without switching to them: a running session's row
   counts its busy tabs (**◑** and a number, also on a folded-up folder), and

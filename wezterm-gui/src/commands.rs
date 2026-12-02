@@ -1558,6 +1558,19 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
             icon: None,
         },
         AdjustPaneSize(PaneDirection::Next | PaneDirection::Prev, _) => return None,
+        EqualizePanes => CommandDef {
+            brief: "平分当前页签里所有窗格的大小".into(),
+            doc: "重新排布当前页签：左右并排的窗格一样宽，上下排列的窗格一样高".into(),
+            keys: vec![(
+                Modifiers::CTRL
+                    .union(Modifiers::ALT)
+                    .union(Modifiers::SHIFT),
+                "=".into(),
+            )],
+            args: &[ArgType::ActivePane],
+            menubar: &["Window", "Resize Pane"],
+            icon: None,
+        },
         ActivatePaneDirection(PaneDirection::Next | PaneDirection::Prev) => return None,
         ActivatePaneDirection(PaneDirection::Left) => CommandDef {
             brief: "Activate Pane Left".into(),
@@ -2238,6 +2251,7 @@ fn compute_default_actions() -> Vec<KeyAssignment> {
         AdjustPaneSize(PaneDirection::Right, 1),
         AdjustPaneSize(PaneDirection::Up, 1),
         AdjustPaneSize(PaneDirection::Down, 1),
+        EqualizePanes,
         ActivatePaneDirection(PaneDirection::Left),
         ActivatePaneDirection(PaneDirection::Right),
         ActivatePaneDirection(PaneDirection::Up),

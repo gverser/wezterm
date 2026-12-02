@@ -65,6 +65,9 @@ pub fn slot_size(member: &TerminalSize, header_rows: usize) -> TerminalSize {
     }
 }
 
+/// A clone shares its panes with the original; `Tab` clones a whole tree
+/// to lay a change out before committing to it.
+#[derive(Clone)]
 pub struct PaneStack {
     panes: Vec<Arc<dyn Pane>>,
     /// Always a valid index into `panes` while `panes` is non-empty.

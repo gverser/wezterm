@@ -903,6 +903,12 @@ pub struct Config {
     #[dynamic(default = "default_true")]
     pub unzoom_on_switch_pane: bool,
 
+    /// Whether splitting a pane at the default size, or closing one, evens
+    /// out the row or column of panes it is in, instead of halving the
+    /// split pane or giving the closed pane's room to its neighbor.
+    #[dynamic(default = "default_true")]
+    pub auto_equalize_panes: bool,
+
     /// Reserve one row at the top of every pane for a pane tab strip.
     #[dynamic(default)]
     pub enable_pane_tab_bar: bool,

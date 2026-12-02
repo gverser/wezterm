@@ -596,6 +596,7 @@ pub enum KeyAssignment {
     StartWindowDrag,
 
     AdjustPaneSize(PaneDirection, usize),
+    EqualizePanes,
     ActivatePaneDirection(PaneDirection),
     ActivatePaneByIndex(usize),
     TogglePaneZoomState,
@@ -759,6 +760,7 @@ mod test {
             KeyAssignment::MovePaneToStack(PaneDirection::Left),
             KeyAssignment::SpreadPaneStack,
             KeyAssignment::MovePanesToNewTabs,
+            KeyAssignment::EqualizePanes,
         ];
         for action in actions {
             let value = action.to_dynamic();
